@@ -3,7 +3,9 @@
 import { fmtDate, fmtMoney, fmtUsd } from "../../lib/format";
 
 type Amount = string | number | null;
-export type MarketTotal = { nav: Amount; day_pnl: Amount; accounts: string[] };
+type Market = "KR" | "US";
+type MarketPnl = { unrealized_pnl: Amount; total_pnl: Amount };
+export type MarketTotal = Partial<MarketPnl> & { nav: Amount; day_pnl: Amount; accounts: string[] };
 export type Fx = { pair: string; rate: Amount; as_of: string | null; converted_total: Amount };
 export type OverviewGroup = { krw: MarketTotal; usd: MarketTotal; fx: Fx | null; paused: boolean; at: string };
 export type Overview = OverviewGroup & { by_env?: Partial<Record<"paper" | "real", OverviewGroup>> };
@@ -23,6 +25,7 @@ export type Account = {
   cash_at?: string | null;
   usd_nav?: Amount;
   day_pnl: Amount;
+  pnl_by_market?: Partial<Record<Market, MarketPnl>>;
   positions_count: number | null;
   pending_approvals: number | null;
 };
@@ -30,9 +33,13 @@ export type Account = {
 export type Totals = {
   krw: string;
   krwPnl: string;
+  krwUnrealized: string;
+  krwTotalPnl: string;
   krwScope: string;
   usd: string;
   usdPnl: string;
+  usdUnrealized: string;
+  usdTotalPnl: string;
   usdScope: string;
   fxLine: string | null;
   converted: string | null;
@@ -92,6 +99,7 @@ export type AccountCard = {
   paused: boolean;
   nav: string;
   dayPnl: string;
+  marketPnl: { market: Market; unrealized: string; total: string }[];
   positions: number;
   pending: number;
 };
@@ -100,9 +108,9 @@ const LANE_LABEL: Record<string, string> = { spot: "현물", scalp: "단타", fo
 const MODE_LABEL: Record<string, string> = { auto: "자동", approve: "승인", off: "끔" };
 
 /** 양수면 「+」를 붙인다(음수는 형식 함수가 「-」를 붙임, null 은 「—」). */
-function signed(v: Amount, fmt: (v: Amount) => string): string {
-  const s = fmt(v);
-  return v !== null && Number(v) > 0 ? `+${s}` : s;
+function signedMoney(v: Amount | undefined, currency: string): string {
+  const s = moneyUnit(v, currency);
+  return s !== "—" && Number(v) > 0 ? `+${s}` : s;
 }
 
 /** 날짜로 읽히면 `fmtDate`, 아니면(「11월 4일 종가」 같은 문구) 그대로. */
@@ -112,14 +120,16 @@ function asOfText(asOf: string | null): string {
 }
 
 export function totals(o: OverviewGroup, accounts?: Account[] | null): Totals {
-  const krw = (v: Amount) => moneyUnit(v, "KRW");
-  const usd = (v: Amount) => moneyUnit(v, "USD");
   return {
-    krw: krw(o.krw.nav),
-    krwPnl: signed(o.krw.day_pnl, krw),
+    krw: moneyUnit(o.krw.nav, "KRW"),
+    krwPnl: signedMoney(o.krw.day_pnl, "KRW"),
+    krwUnrealized: signedMoney(o.krw.unrealized_pnl, "KRW"),
+    krwTotalPnl: signedMoney(o.krw.total_pnl, "KRW"),
     krwScope: scopeText(o.krw.accounts, accounts),
-    usd: usd(o.usd.nav),
-    usdPnl: signed(o.usd.day_pnl, usd),
+    usd: moneyUnit(o.usd.nav, "USD"),
+    usdPnl: signedMoney(o.usd.day_pnl, "USD"),
+    usdUnrealized: signedMoney(o.usd.unrealized_pnl, "USD"),
+    usdTotalPnl: signedMoney(o.usd.total_pnl, "USD"),
     usdScope: scopeText(o.usd.accounts, accounts),
     fxLine: o.fx ? `적용 환율 ${o.fx.pair} ${fmtUsd(o.fx.rate)} (${asOfText(o.fx.as_of)})` : "환율 없음",
     converted: o.fx ? `환산 합계 ${moneyUnit(o.fx.converted_total, "KRW")}` : null,
@@ -128,7 +138,7 @@ export function totals(o: OverviewGroup, accounts?: Account[] | null): Totals {
 
 export function cardRows(accounts: Account[]): AccountCard[] {
   return accounts.map((a) => {
-    const money = (v: Amount) => moneyUnit(v, a.currency);
+    const markets = (["KR", "US"] as const).filter((m) => a.markets?.includes(m) ?? !!a.pnl_by_market?.[m]);
     return {
       id: a.id,
       href: `/accounts/${encodeURIComponent(a.id)}`,
@@ -138,8 +148,13 @@ export function cardRows(accounts: Account[]): AccountCard[] {
       mode: MODE_LABEL[a.mode] ?? a.mode,
       modeNote: a.mode_note ?? null,
       paused: !!a.paused,
-      nav: money(a.nav),
-      dayPnl: signed(a.day_pnl, money),
+      nav: moneyUnit(a.nav, a.currency),
+      dayPnl: signedMoney(a.day_pnl, a.currency),
+      marketPnl: markets.map((market) => {
+        const pnl = a.pnl_by_market?.[market];
+        const currency = market === "US" ? "USD" : "KRW";
+        return { market, unrealized: signedMoney(pnl?.unrealized_pnl, currency), total: signedMoney(pnl?.total_pnl, currency) };
+      }),
       positions: a.positions_count ?? 0,
       pending: a.pending_approvals ?? 0,
     };

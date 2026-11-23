@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import tempfile
 import time
 from datetime import datetime
@@ -167,6 +168,63 @@ def command(bin_path: Path, schema: Path, output: Path, cfg: CodexDebateSettings
     return [*cmd, "-"]
 
 
+_EXIT_REASONS = (
+    ("인증 거부", ("401 unauthorized", "invalid_api_key", "token_expired", "refresh_token_reused")),
+    ("접근 권한 거부", ("403 forbidden", "permission_denied")),
+    ("사용 한도 도달", ("usage_limit_reached", "insufficient_quota", "hit your usage limit")),
+    ("요청 빈도 제한", ("429 too many requests", "rate_limit_exceeded")),
+    ("출력 스키마 거부", ("invalid_json_schema", "invalid schema for response_format")),
+    ("모델 선택 오류", ("model_not_found", "unsupported_model")),
+    ("CLI 실행 옵션 오류", ("unexpected argument", "unrecognized option", "unknown variant")),
+    ("연결 실패", ("workspace routing discovery failed", "connection refused",
+                 "error sending request", "connection timed out")),
+)
+
+
+def _exit_reason(stdout: str, stderr: str) -> str | None:
+    """CLI 실패 이벤트와 진단 출력을 고정된 사유로 변환한다. 공급자의 원문은 보관하지 않는다."""
+    def classify(message: str) -> str | None:
+        text = message.casefold()
+        return next((label for label, markers in _EXIT_REASONS
+                     if any(marker in text for marker in markers)), None)
+
+    for line in reversed(stdout.splitlines()):
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict) or event.get("type") not in ("turn.failed", "error"):
+            continue
+        error = event.get("error") or event
+        if isinstance(error, dict):
+            return classify(f"{error.get('code', '')} {error.get('message', '')}")
+        return None
+    # stdout에 실패 이벤트가 없을 때만 stderr의 마지막 오류를 쓴다. 앞선 경고는 무시한다.
+    for line in reversed(stderr.splitlines()):
+        if re.search(r"(?:^|\s)error[:\s]", line, re.IGNORECASE):
+            return classify(line)
+    return None
+
+
+_PUBLIC_ERROR = re.compile(
+    r"(?:Codex 비정상 종료\(exit=-?[0-9]{1,10}\)(?: · (?:"
+    + "|".join(re.escape(reason) for reason, _ in _EXIT_REASONS)
+    + r"))?|Codex 일일 호출 상한\([0-9]{1,5}\) 소진|Codex 최종 JSON 출력이 없습니다"
+    r"|Codex 턴 side/round 불일치|Codex 토론 규칙 검증 실패"
+    r"|Codex 실패: (?:TimeoutExpired|SessionCancelled|CodexNotFound|ValidationError|OSError"
+    r"|FileNotFoundError|PermissionError|UnicodeDecodeError|JSONDecodeError))"
+    r"(?: \(단계: (?:실행 준비|실행|출력 읽기|출력 스키마 검증|근거 정규화|토론 규칙 검증"
+    r"|사용량 파싱|성공 기록)\))?"
+)
+
+
+def public_error(value: str | None) -> str | None:
+    """구버전이 기록한 검증 오류에는 연구 자료 원문이 섞일 수 있다."""
+    if value is None or _PUBLIC_ERROR.fullmatch(value):
+        return value
+    return "Codex 오류 · 상세 원인 미확인"
+
+
 def _usage(stdout: str) -> tuple[int | None, int | None]:
     usage = {}
     for line in stdout.splitlines():
@@ -300,7 +358,9 @@ def run_turn(
                 **({"cancel": cancel} if cancel is not None else {}),
             )
             if proc.returncode:
-                raise CodexError(f"Codex 비정상 종료(exit={proc.returncode})")
+                reason = _exit_reason(proc.stdout or "", proc.stderr or "")
+                message = f"Codex 비정상 종료(exit={proc.returncode})"
+                raise CodexError(f"{message} · {reason}" if reason else message)
             stage = "출력 읽기"
             if not output.is_file():
                 raise CodexError("Codex 최종 JSON 출력이 없습니다")

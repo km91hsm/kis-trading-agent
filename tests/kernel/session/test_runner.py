@@ -925,6 +925,10 @@ def test_codex_mid_failure_reruns_once_with_claude(project, conn):
     assert len(prompts) == 2
     assert result.ok
     assert "codex-turn" in prompts[0] and "codex-turn" not in prompts[1]  # 두 번째는 Claude 2인
+    failed, retry = conn.execute("SELECT * FROM runs ORDER BY id").fetchall()
+    assert failed["status"] == "error" and retry["status"] == "ok"
+    assert json.loads(retry["result_json"] or "{}").get("retry_of_run_id") == failed["id"]
+    assert json.loads(retry["result_json"])["retry_mode"] == "claude_only"
 
 
 def test_incomplete_debate_without_codex_mark_reruns_once(project, conn):
@@ -935,6 +939,9 @@ def test_incomplete_debate_without_codex_mark_reruns_once(project, conn):
     assert len(prompts) == 2
     assert "codex-turn" in prompts[1]  # 표시가 없으니 교차 토론 그대로
     assert not result.ok and "필수 토론 미완료" in result.error
+    for row in conn.execute("SELECT * FROM runs"):
+        assert row["status"] == "error"
+        assert "retry_of_run_id" not in json.loads(row["result_json"] or "{}")
 
 
 def test_cancelled_incomplete_debate_is_not_rerun(project, conn):

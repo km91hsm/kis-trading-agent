@@ -28,6 +28,7 @@ from trader.features.accounts.settings import (
 from trader.kernel.config import ConfigError, Env, Market
 from trader.kernel.config.secrets import Secrets, account_prefix
 from trader.kernel.execution.types import dead_status_sql
+from trader.kernel.ledger.db import now_iso
 from trader.kernel.platform.fsutil import atomic_replace
 
 ID_RE = re.compile(r"^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$")
@@ -70,7 +71,8 @@ def _line(spec: AccountSpec, indent: str) -> str:
     return (
         f'{indent}- {{id: {spec.id}, env: {spec.env}, cano: "{CANO_PLACEHOLDER}", '
         f'acnt_prdt_cd: "{_FO_PRODUCT if fo else _STOCK_PRODUCT}", '
-        f'markets: [{", ".join(markets)}], mode: "{mode}"{tail}}}'
+        f'markets: [{", ".join(markets)}], mode: "{mode}"{tail}, '
+        f'registered_at: "{now_iso(microseconds=True)}"}}'
     )
 
 

@@ -9,7 +9,13 @@ from collections.abc import Iterable, Sequence
 from pathlib import Path
 
 from trader.kernel.daemon.migrations import QUEUE
-from trader.kernel.execution.migrations import EXECUTION, EXECUTION_V7, EXECUTION_V20
+from trader.kernel.execution.migrations import (
+    EXECUTION,
+    EXECUTION_V7,
+    EXECUTION_V20,
+    EXECUTION_V21,
+    EXECUTION_V22,
+)
 from trader.kernel.execution.types import ORIGIN_CHECK
 from trader.kernel.lane.types import LANES
 from trader.kernel.ledger.db import LedgerError
@@ -32,6 +38,8 @@ KERNEL_MODULES: list[Migration] = [
     EXECUTION,
     EXECUTION_V7,
     EXECUTION_V20,
+    EXECUTION_V21,
+    EXECUTION_V22,
     QUEUE,
     WEB,
     RESEARCH,

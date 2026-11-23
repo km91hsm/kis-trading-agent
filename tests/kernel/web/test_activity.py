@@ -9,8 +9,10 @@ from tests.kernel.web.conftest import NOW, ledger_deps, make_client
 
 
 def _run(conn, *, kind="analyze", market="US", status="error", start=-60, end=-50,
-         error="타임아웃", params=None):
+         error="타임아웃", params=None, retry_of=None):
     result = None if params is None else json.dumps({"params": params})
+    if retry_of is not None:
+        result = json.dumps({"retry_of_run_id": retry_of, "retry_mode": "claude_only"})
     return conn.execute(
         "INSERT INTO runs(kind,market,started_at,finished_at,status,error,result_json) "
         "VALUES (?,?,?,?,?,?,?)",
@@ -88,6 +90,45 @@ def test_runs_unknown_scope_stays_unconfirmed_even_after_same_market_success(pro
     conn.commit()
     row = next(r for r in make_client(deps).get("/api/runs").json() if r["id"] == failed)
     assert row["outcome"] == "failed" and row["followup_at"] is None
+    conn.close()
+
+
+def test_only_explicit_retry_confirms_its_own_scope_less_failure(project):
+    deps = ledger_deps(project)
+    conn = deps.conn_factory()
+    failed = _run(conn)
+    independent = _run(conn)
+    # 원장은 초 단위라 첫 종료와 다음 시작 시각이 같을 수 있다.
+    retry = _run(conn, status="ok", start=-50, end=-45, error=None, retry_of=failed)
+    conn.commit()
+    client = make_client(deps)
+    rows = {row["id"]: row for row in client.get("/api/runs").json()}
+    assert rows[failed]["outcome"] == "followed_by_success"
+    assert rows[failed]["followup_at"] == rows[retry]["finished_at"]
+    assert rows[failed]["followup_run_id"] == retry and rows[failed]["retry_mode"] == "claude_only"
+    assert rows[failed]["status"] == "error" and rows[failed]["error"] == "타임아웃"
+    assert rows[independent]["outcome"] == "failed" and not rows[independent]["scope_confirmed"]
+    counts = client.get("/api/jobs/activity").json()["recent_errors"]
+    assert counts == {"total": 2, "failed": 1, "interrupted": 0, "followed_by_success": 1}
+    conn.close()
+
+
+@pytest.mark.parametrize("change", [
+    {"kind": "screen"}, {"market": "KR"}, {"status": "error"}, {"status": "skipped"},
+    {"status": "running"}, {"end": None}, {"start": -51}, {"end": -55},
+    {"retry_of": "1"}, {"retry_of": True},
+])
+def test_invalid_retry_link_does_not_clear_failure(project, change):
+    deps = ledger_deps(project)
+    conn = deps.conn_factory()
+    failed = _run(conn)
+    candidate = {"status": "ok", "start": -49, "end": -45, "error": None, "retry_of": failed}
+    _run(conn, **{**candidate, **change})
+    conn.commit()
+    rows = make_client(deps).get("/api/runs").json()
+    row = next(r for r in rows if r["id"] == failed)
+    assert row["outcome"] == "failed" and row["followup_at"] is None
+    assert not row.get("followup_run_id")
     conn.close()
 
 

@@ -79,13 +79,16 @@ def test_prune_keeps_persistent_keys_with_date_like_account_ids(project, conn):
     """계좌 id 에 날짜 모양이 있어도 영구 키는 지우지 않는다."""
     control.set_flag(conn, "paused:2024-01-01", True)
     control.set_flag(conn, "watchlist:2024-01-01:KR", ["005930"])
+    generation = {"since": NEW, "env": "paper"}
+    control.set_flag(conn, "account_pnl:2024-01-01", generation)
     control.set_flag(conn, "reconcile:paper-2026-01-01:KR:2026-01-02", {"x": 1})
     out = retention.prune(conn, project / "state", today=TODAY, keep_days=120)
     assert out["control"] == 1
     assert control.get_flag(conn, "paused:2024-01-01") is True
     assert control.get_flag(conn, "watchlist:2024-01-01:KR") == ["005930"]
+    assert control.get_flag(conn, "account_pnl:2024-01-01") == generation
     assert retention.PERSISTENT_PREFIXES == frozenset(
-        {"paused", "watchlist", "telegram_offset", "memory_breaker"}
+        {"paused", "watchlist", "telegram_offset", "memory_breaker", "account_pnl"}
     )
 
 

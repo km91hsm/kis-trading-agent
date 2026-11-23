@@ -27,10 +27,19 @@ import {
   type OverviewGroup,
 } from "./accounts.ts";
 
+function pnlCell(row: AccountCard, field: "unrealized" | "total") {
+  if (!row.marketPnl.length) return "—";
+  return row.marketPnl.map((pnl) => (
+    <span key={pnl.market} className="account-pnl-line">
+      {row.marketPnl.length > 1 && <small>{pnl.market} </small>}{pnl[field]}
+    </span>
+  ));
+}
+
 /** 계좌 표 — 첫 열의 id 가 계좌별 화면 링크(data-account-row). 숫자 열은 오른쪽 정렬·tabular. */
 const ACCOUNT_COLUMNS: Column<AccountCard>[] = [
   {
-    key: "id", label: "계좌", width: "26%", long: true,
+    key: "id", label: "계좌", width: "17%", long: true,
     render: (c) => (
       <>
         <Link to={c.href} data-account-row={c.id} className="account-link">{c.id}</Link>{" "}
@@ -39,9 +48,9 @@ const ACCOUNT_COLUMNS: Column<AccountCard>[] = [
       </>
     ),
   },
-  { key: "lane", label: "레인", width: "10%" },
+  { key: "lane", label: "레인", width: "6%" },
   {
-    key: "mode", label: "모드", width: "16%",
+    key: "mode", label: "모드", width: "10%",
     render: (c) => (
       <>
         {c.mode}
@@ -50,18 +59,20 @@ const ACCOUNT_COLUMNS: Column<AccountCard>[] = [
       </>
     ),
   },
-  { key: "nav", label: "순자산", width: "16%", align: "num" },
-  { key: "dayPnl", label: "당일 손익", width: "14%", align: "num" },
-  { key: "positions", label: "보유", width: "8%", align: "num", render: (c) => `${c.positions}종목` },
+  { key: "nav", label: "순자산", width: "14%", align: "num" },
+  { key: "dayPnl", label: "당일 손익", width: "13%", align: "num" },
+  { key: "unrealized", label: "보유 평가손익", width: "14%", align: "num", render: (c) => pnlCell(c, "unrealized") },
+  { key: "total", label: "전체 손익", width: "14%", align: "num", render: (c) => pnlCell(c, "total") },
+  { key: "positions", label: "보유", width: "5%", align: "num", render: (c) => `${c.positions}종목` },
   {
-    key: "pending", label: "승인 대기", width: "10%", align: "chip",
+    key: "pending", label: "승인 대기", width: "7%", align: "chip",
     render: (c) => (c.pending > 0 ? <Chip tone="warn">{c.pending}건</Chip> : <span className="muted">없음</span>),
   },
 ];  // fmt: skip
 
 export function Accounts() {
-  const overview = useResource<Overview>("/accounts/overview", undefined, ["accounts", "positions", "control"]);
-  const accounts = useResource<Account[]>("/accounts", undefined, ["accounts", "approvals", "control"]);
+  const overview = useResource<Overview>("/accounts/overview", undefined, ["accounts", "positions", "orders", "control"]);
+  const accounts = useResource<Account[]>("/accounts", undefined, ["accounts", "positions", "orders", "approvals", "control"]);
   // 전역 paused 는 /accounts 행마다 같은 값으로 실린다. 계좌가 없으면 합계 쪽 값, 둘 다 모르면 false(일시정지 버튼 — 안전한 방향).
   const paused = accounts.data?.length ? accounts.data.some((a) => a.paused) : (overview.data?.paused ?? false);
   const spotCards = accounts.data ? cardRows(accounts.data.filter((a) => a.lane !== "fo")) : [];
@@ -83,6 +94,11 @@ export function Accounts() {
 
       <section id="overview" className="screen-section">
         <h2>계좌별 자산 현황</h2>
+        <p className="account-pnl-note">
+          보유 평가손익은 최신 잔고의 평가액에서 증권사 평균 매입가 기준 원가를 뺀 금액입니다.
+          전체 손익은 여기에 원장에 기록된 매도의 누적 실현손익(이동평균법)을 더합니다.
+          수수료·세금은 제외하며, 계산 자료가 부족하면 —로 표시합니다.
+        </p>
         {overview.error ? (
           <Empty title="합계를 불러오지 못했습니다" onRetry={overview.reload} retrying={overview.loading} helpHref="/system/admin#secrets" helpLabel="연결 설정 확인">{overview.error.message}</Empty>
         ) : overview.data ? (
@@ -195,14 +211,18 @@ function CurrencyTotals({ data, accounts }: { data: OverviewGroup; accounts: Acc
   return (
     <div className="kpi-strip">
       <div className="kpi" data-kpi="krw">
-        <span className="kpi-label">원화 합계 · {t.krwScope}</span>
+        <span className="kpi-label">원화 합계 · 순자산 집계 {t.krwScope}</span>
         <span className="kpi-value num">{t.krw}</span>
         <span className="kpi-sub num">당일 손익 {t.krwPnl}</span>
+        <span className="kpi-sub num">보유 평가손익 {t.krwUnrealized}</span>
+        <span className="kpi-sub num">전체 손익 {t.krwTotalPnl}</span>
       </div>
       <div className="kpi" data-kpi="usd">
-        <span className="kpi-label">달러 합계 · {t.usdScope}</span>
+        <span className="kpi-label">달러 합계 · 순자산 집계 {t.usdScope}</span>
         <span className="kpi-value num">{t.usd}</span>
         <span className="kpi-sub num">당일 손익 {t.usdPnl}</span>
+        <span className="kpi-sub num">보유 평가손익 {t.usdUnrealized}</span>
+        <span className="kpi-sub num">전체 손익 {t.usdTotalPnl}</span>
       </div>
       <div className="kpi" data-kpi="fx">
         <span className="kpi-label">참고 · 합계 계산에 쓰지 않음</span>

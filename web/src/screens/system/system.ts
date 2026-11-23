@@ -157,7 +157,8 @@ export function requestRows(requests: JobRequest[]): RequestRow[] {
 }
 
 // ── runs·calls ───────────────────────────────────────────────────────────────
-export type Run = OutcomeFields & {
+type RetryFields = { followup_run_id?: number; retry_mode?: "claude_only" | "with_codex" | null };
+export type Run = OutcomeFields & RetryFields & {
   id: number;
   kind: string;
   market: string | null;
@@ -167,7 +168,7 @@ export type Run = OutcomeFields & {
   error: string | null;
   result_json: unknown;
 };
-export type RunRow = OutcomeFields & { id: number; kind: string; market: string; status: string; tone: Tone; started_at: string | null; duration: string; error: string | null };
+export type RunRow = OutcomeFields & RetryFields & { id: number; kind: string; market: string; status: string; tone: Tone; started_at: string | null; duration: string; error: string | null };
 
 /** 소요 「<1초」·「4초」·「1분 36초」·「2시간 3분」. 시작·끝이 없거나 깨지면 —. */
 export function durationText(from: string | null, to: string | null): string {
@@ -196,6 +197,8 @@ export function runRows(runs: Run[]): RunRow[] {
       duration: durationText(r.started_at, r.finished_at),
       error: r.error,
       followup_at: r.followup_at,
+      followup_run_id: r.followup_run_id,
+      retry_mode: r.retry_mode,
       scope_confirmed: r.scope_confirmed,
     };
   });

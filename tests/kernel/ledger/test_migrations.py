@@ -34,13 +34,13 @@ def test_kernel_registry_is_valid_v1():
     assert [(m.version, m.name, m.owner) for m in KERNEL] == [(1, "kernel-core", "kernel")]
 
 
-def test_all_migrations_through_v20_include_session_tables(project):
+def test_all_migrations_through_v22_include_session_tables(project):
     from trader.kernel.ledger import db
     from trader.kernel.registry import discover
     from trader.kernel.registry.contracts import all_migrations
 
     migs = all_migrations(discover())
-    assert [m.version for m in migs] == list(range(1, 21))
+    assert [m.version for m in migs] == list(range(1, 23))
     v4 = next(m for m in migs if m.version == 4)
     assert v4.owner == "kernel/session"
     c = db.connect()
@@ -72,3 +72,24 @@ def test_migration_15_adds_decided_columns_to_approvals(project):
     cols = {r["name"] for r in c.execute("PRAGMA table_info(approvals)")}
     c.close()
     assert {"decided_by", "decided_channel"} <= cols
+
+
+def test_v21_observes_existing_cumulative_fills_at_migration(project):
+    from datetime import UTC, datetime
+
+    from trader.kernel.ledger import db
+    from trader.kernel.registry import discover
+    from trader.kernel.registry.contracts import all_migrations
+
+    migs = all_migrations(discover())
+    c = db.connect()
+    try:
+        db.init_schema(c, [m for m in migs if m.version <= 20])
+        c.execute("INSERT INTO fills(order_id, account_id, qty, price, filled_at) "
+                  "VALUES(1, 'legacy', 1, '10', '2020-01-01T00:00:00+00:00')")
+        before = datetime.now(UTC)
+        db.init_schema(c, migs)
+        observed = datetime.fromisoformat(c.execute("SELECT observed_at FROM fills").fetchone()[0])
+        assert before <= observed <= datetime.now(UTC)
+    finally:
+        c.close()

@@ -716,6 +716,41 @@ def test_status_throttle_uses_cross_need_like_next_start(conn, tmp_path, monkeyp
     assert p.status(conn, s, now=NOW)["throttle"]["state"] == "ok"
 
 
+def test_status_distinguishes_codex_call_result_from_other_activity(conn):
+    from trader.kernel.session import research_policy as p
+
+    def status():
+        return p.status(conn, settings(), now=NOW)
+
+    def call(provider, state, when, duration, *, counted=1, error=None):
+        conn.execute(
+            "INSERT INTO research_calls(provider,policy_hash,input_hash,prompt_hash,schema_hash,"
+            "status,error,counts_toward_cap,created_at,duration_ms) "
+            "VALUES (?,'p','i','p','s',?,?,?,?,?)",
+            (provider, state, error, counted, when, duration),
+        )
+
+    assert status()["last_call"] is None
+    safe = "Codex 비정상 종료(exit=1) · 인증 거부 (단계: 실행)"
+    call("codex", "error", "2026-11-07T01:05:00Z", 1000, error=safe)
+    call("claude", "ok", "2026-11-07T01:06:00Z", 2000)
+    call("codex", "running", "2026-11-07T01:08:00Z", None)
+    failed = status()
+    assert failed["last_error"] == safe
+    assert failed["last_call"] == {"status": "error", "finished_at": "2026-11-07T01:05:01.000Z"}
+
+    # 병렬로 먼저 시작한 호출이라도 더 늦게 끝난 결과가 최신이다.
+    call("codex", "ok", "2026-11-07T01:00:00Z", 420000)
+    call("codex", "error", "2026-11-07T01:09:00Z", None, counted=0,
+         error="Codex 일일 호출 상한(10) 소진")
+    recovered = status()
+    assert recovered["last_call"] == {"status": "ok", "finished_at": "2026-11-07T01:07:00.000Z"}
+    assert recovered["last_error"] == "Codex 일일 호출 상한(10) 소진"
+    # 구버전 검증 오류에는 입력 자료가 포함될 수 있다.
+    call("codex", "error", "2026-11-07T01:10:00Z", 300, error="잘못된 근거 PRIVATE")
+    assert "PRIVATE" not in json.dumps(status(), ensure_ascii=False)
+
+
 def test_throttle_settings_are_not_part_of_policy_hash(conn, tmp_path):
     """조절 설정(usage_throttle·hard_pct)은 시작 판단 입력일 뿐 — 바뀌어도(업데이트·yaml 수정)
     진행 중

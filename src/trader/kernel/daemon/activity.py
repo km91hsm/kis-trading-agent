@@ -73,11 +73,29 @@ def _outcome(row: dict, source: Source) -> str | None:
     )
 
 
+def _valid_retry(failed: dict | None, retry: dict) -> bool:
+    if (
+        failed is None
+        or retry["id"] <= failed["id"]
+        or retry["kind"] != failed["kind"]
+        or not failed["market"]
+        or retry["market"] != failed["market"]
+    ):
+        return False
+    end = _time(failed.get("finished_at"))
+    start = _time(retry.get("started_at"))
+    finish = _time(retry.get("finished_at"))
+    # 원장은 초 단위다. 명시된 재시도에서는 두 실행이 맞닿는 같은 초도 가능하다.
+    return end is not None and start is not None and finish is not None and end <= start <= finish
+
+
 def annotate(conn: sqlite3.Connection, rows: list[dict], *, source: Source) -> list[dict]:
     """표시 대상 밖의 후속 성공도 조회한다. 원시 status/error와 전달받은 행은 보존한다."""
     failed = [r for r in rows if _outcome(r, source) == "failed"]
     bounds = [t for r in failed if (t := _time(r.get("finished_at"))) is not None]
     successes: dict[tuple[str, str], list[dict]] = {}
+    failed_runs = {r["id"]: r for r in failed} if source == "runs" else {}
+    retries: dict[int, dict] = {}
     if bounds:
         # source는 외부 입력이 아니라 이 모듈이 정한 테이블 이름이다.
         if source not in {"runs", "job_requests"}:
@@ -86,11 +104,19 @@ def annotate(conn: sqlite3.Connection, rows: list[dict], *, source: Source) -> l
         candidates = conn.execute(
             f"SELECT * FROM {source} WHERE status='ok' "
             f"AND kind IN ({','.join('?' for _ in kinds)}) "
-            "AND julianday(started_at) > julianday(?)",
+            "AND julianday(started_at) >= julianday(?)",
             [*kinds, min(bounds).isoformat()],
         )
         for candidate in candidates:
             success = dict(candidate)
+            if source == "runs":
+                data = _object(success["result_json"]) or {}
+                success["result_json"] = data
+                if "retry_of_run_id" in data:
+                    parent = data["retry_of_run_id"]
+                    if type(parent) is int and _valid_retry(failed_runs.get(parent), success):
+                        retries[parent] = success
+                    continue
             scope = _scope(success, source)
             if scope is not None:
                 successes.setdefault((success["kind"], scope), []).append(success)
@@ -99,7 +125,16 @@ def annotate(conn: sqlite3.Connection, rows: list[dict], *, source: Source) -> l
         scope = _scope(row, source)
         outcome = _outcome(row, source)
         followup_at = None
-        if outcome == "failed":
+        retry = retries.get(row["id"])
+        retry_fields = {}
+        if retry is not None:
+            outcome, followup_at = "followed_by_success", retry["finished_at"]
+            mode = retry["result_json"].get("retry_mode")
+            retry_fields = {
+                "followup_run_id": retry["id"],
+                "retry_mode": mode if mode in ("claude_only", "with_codex") else None,
+            }
+        elif outcome == "failed":
             end = _time(row.get("finished_at"))
             matched = []
             if scope is not None and end is not None:
@@ -111,7 +146,7 @@ def annotate(conn: sqlite3.Connection, rows: list[dict], *, source: Source) -> l
             if matched:
                 outcome, followup_at = "followed_by_success", min(matched)[1]
         out.append({**row, "outcome": outcome, "followup_at": followup_at,
-                    "scope_confirmed": scope is not None})
+                    "scope_confirmed": scope is not None or retry is not None, **retry_fields})
     return out
 
 

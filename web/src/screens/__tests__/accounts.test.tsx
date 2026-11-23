@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { Accounts } from "../accounts/Accounts.tsx";
 import { tokenStore } from "../../lib/api";
 import { clearResourceCache } from "../../lib/cache";
-import { setEventsClient, type EventsClient } from "../../lib/sse";
+import { setEventsClient, type EventsCallback, type EventsClient, type EventSnapshot } from "../../lib/sse";
 import { installFakeFetch, type FakeFetch } from "../../test/fakeFetch";
 import { flush, render } from "../../test/render";
 import { fixtureAccounts, fixtureFoSummary, fixtureOverview } from "../../test/fixtures/accounts";
@@ -59,6 +59,65 @@ const bodyOf = (c: { init?: RequestInit }) => JSON.parse(String(c.init!.body));
 const dialog = () => document.querySelector('[role="dialog"]') as HTMLElement;
 
 describe("계좌·보유 통합 화면", () => {
+  test("환경별 원화·달러에 당일, 보유와 전체 손익을 각각 표시한다", async () => {
+    const { paper, real } = fixtureOverview().by_env;
+    await mount(routes({ "GET /api/accounts/overview": fixtureOverview({ by_env: {
+      paper: {
+        ...paper,
+        krw: { ...paper.krw, unrealized_pnl: "3000", total_pnl: "-700" },
+        usd: { ...paper.usd, unrealized_pnl: "-2.75", total_pnl: null },
+      },
+      real: { ...real, krw: { ...real.krw, unrealized_pnl: 0, total_pnl: "0" } },
+    } }) }));
+    const kpi = (env: string, currency: string) =>
+      section("overview").querySelector(`[data-overview-env="${env}"] [data-kpi="${currency}"]`)!.textContent;
+    expect(kpi("paper", "krw")).toContain("당일 손익 +120,000원");
+    expect(kpi("paper", "krw")).toContain("보유 평가손익 +3,000원");
+    expect(kpi("paper", "krw")).toContain("전체 손익 -700원");
+    expect(kpi("paper", "usd")).toContain("보유 평가손익 -$2.75");
+    expect(kpi("paper", "usd")).toContain("전체 손익 —");
+    expect(kpi("real", "krw")).toContain("보유 평가손익 0원");
+    expect(kpi("real", "krw")).toContain("전체 손익 0원");
+    expect(kpi("real", "usd")).toContain("보유 평가손익 —");
+    expect(kpi("real", "usd")).toContain("전체 손익 —");
+  });
+
+  test("혼합 계좌는 두 통화 손익을 분리하고 옛 응답의 단일 계좌는 미확인으로 표시한다", async () => {
+    const [paper, real] = fixtureAccounts();
+    await mount(routes({ "GET /api/accounts": [
+      { ...paper, pnl_by_market: {
+        KR: { unrealized_pnl: 0, total_pnl: "2300" },
+        US: { unrealized_pnl: "-2.75", total_pnl: null },
+      } },
+      { ...real, markets: ["US"], currency: "USD" },
+    ] }));
+    const table = section("overview").querySelector("table")!;
+    const headings = Array.from(table.tHead!.rows[0].cells, (c) => c.textContent);
+    const start = headings.indexOf("당일 손익");
+    expect(headings.slice(start, start + 3)).toEqual(["당일 손익", "보유 평가손익", "전체 손익"]);
+    const [mixed, legacy] = Array.from(table.tBodies[0].rows);
+    expect(mixed.cells[start + 1].textContent).toMatch(/KR\s*0원\s*US\s*-\$2\.75/);
+    expect(mixed.cells[start + 2].textContent).toMatch(/KR\s*\+2,300원\s*US\s*—/);
+    expect(legacy.cells[start + 1].textContent).toBe("—");
+    expect(legacy.cells[start + 2].textContent).toBe("—");
+  });
+
+  test.each(["positions", "orders"] as const)("%s 갱신 시 합계와 계좌 행 모두 최신 자료를 읽는다", async (key) => {
+    const listeners = new Set<EventsCallback>();
+    setEventsClient({ ...stub, subscribe(cb) { listeners.add(cb); return () => listeners.delete(cb); } });
+    let nav = "12001";
+    const { paper } = fixtureOverview().by_env;
+    await mount(routes({
+      "GET /api/accounts": () => [{ ...fixtureAccounts()[0], nav }],
+      "GET /api/accounts/overview": () => fixtureOverview({ by_env: { paper: { ...paper, krw: { ...paper.krw, nav } } } }),
+    }));
+    nav = "12002";
+    act(() => listeners.forEach((cb) => cb([key], {} as EventSnapshot)));
+    await flush();
+    expect(section("overview").querySelector('[data-kpi="krw"]')!.textContent).toContain("12,002원");
+    expect(section("overview").querySelector("tbody")!.textContent).toContain("12,002원");
+  });
+
   test("paused 면 모드 옆 「(전체 일시정지로 신규 진입·판단 매도·승인 중지, 위험 청산 계속)」, 아니면 없음", async () => {
     await mount(routes({ "GET /api/accounts": fixtureAccounts().map((a) => ({ ...a, paused: true })) }));
     expect(document.body.textContent).toContain("(전체 일시정지로 신규 진입·판단 매도·승인 중지, 위험 청산 계속)");

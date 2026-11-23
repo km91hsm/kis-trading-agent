@@ -380,6 +380,7 @@ def sync_fills(
                     price=Decimal(f.price),
                     filled_at=f.filled_at.isoformat(),
                     order_no=f.order_no,
+                    account_registered_at=getattr(account, "registered_at", None),
                 )
             except sqlite3.Error:
                 conn.rollback()

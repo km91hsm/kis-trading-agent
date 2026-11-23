@@ -73,7 +73,8 @@ def check_jobs(ctx: OpsContext) -> list[Item]:
                 f"24시간 오류 이력 {n}건 · 확인 필요 {counts['failed']}건 · "
                 f"후속 정상 실행 {counts['followed_by_success']}건 · "
                 f"종료 요청 중단 {counts['interrupted']}건"
-                " — 대상 범위 미확인 이력은 확인 필요에 포함, 현재 장애·원인 해결 여부는 별도 확인",
+                " — 후속 정상은 같은 작업의 재시도나 같은 대상의 후속 실행이 성공한 건수입니다. "
+                "현재 장애·원인 해결 여부는 별도 확인하세요.",
                 link="/system#jobs",
                 count=n,
             )

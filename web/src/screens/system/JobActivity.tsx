@@ -33,7 +33,7 @@ export function JobActivity({ compact = false }: { compact?: boolean }) {
           <p className="job-activity-history">
             최근 24시간 오류 이력 {data.recent_errors.total}건 · 확인 필요 {data.recent_errors.failed}건 · 후속 정상 {data.recent_errors.followed_by_success}건 · 종료 요청 중단 {data.recent_errors.interrupted}건
           </p>
-          {!compact ? <p className="data-muted">오류 이력은 현재 장애 건수와 다릅니다. 같은 대상 범위의 후속 정상 실행도 원인 해결을 보장하지 않습니다. 대상 범위 미확인 이력은 확인 필요로 남깁니다.</p> : null}
+          {!compact ? <p className="data-muted">후속 정상은 같은 작업의 자동 재시도나 같은 대상의 후속 실행이 성공한 건수입니다. 실행 기록에서 재시도 번호와 완료 시각을 확인할 수 있습니다. Claude 대체 성공 후에도 Codex 상태는 별도로 확인하세요.</p> : null}
           <small className="data-muted">{fmtWhen(data.checked_at)} 조회 · 실행 단계는 원장 기록 기준입니다. 실제 진행 여부는 데몬·하트비트와 함께 확인하세요.</small>
         </>
       ))}

@@ -18,9 +18,9 @@ class LedgerError(Exception):
     """원장·마이그레이션 계약 위반."""
 
 
-def now_iso() -> str:
-    """UTC ISO8601(초 정밀도, `+00:00` 표기)."""
-    return datetime.now(UTC).replace(microsecond=0).isoformat()
+def now_iso(*, microseconds: bool = False) -> str:
+    """UTC ISO8601. 같은 초 안의 잔고·체결 관측 순서를 구분할 때는 마이크로초를 남긴다."""
+    return datetime.now(UTC).isoformat(timespec="microseconds" if microseconds else "seconds")
 
 
 def connect(path: Path | None = None) -> sqlite3.Connection:

@@ -759,6 +759,15 @@ def status(conn, settings, *, now, limits: dict | None = None):
         "rovider='codex' AND status='error' ORDER"
         " BY id DESC LIMIT 1"
     ).fetchone()
+    # 실행 전 상한 거절은 오류 이력에만 남긴다. 겹친 호출은 시작 순서와 완료 순서가 다를 수 있다.
+    last_call = conn.execute(
+        "SELECT status, CASE WHEN duration_ms >= 0 THEN "
+        "strftime('%Y-%m-%dT%H:%M:%fZ', created_at, printf('+%.3f seconds', duration_ms/1000.0)) "
+        "END AS finished_at FROM research_calls WHERE provider='codex' "
+        "AND counts_toward_cap=1 AND status IN ('ok','error') "
+        "ORDER BY COALESCE(finished_at, strftime('%Y-%m-%dT%H:%M:%fZ', created_at)) DESC, "
+        "id DESC LIMIT 1"
+    ).fetchone()
     return {
         "enabled": enabled,
         "source": source,
@@ -789,7 +798,8 @@ def status(conn, settings, *, now, limits: dict | None = None):
             "state": "ok" if t_ok else "over",  # over 면 새 분석은 Claude 강세·약세
             "reason": t_reason,
         },
-        "last_error": last[0] if last else None,
+        "last_error": codex.public_error(last[0]) if last else None,
+        "last_call": {"status": last_call[0], "finished_at": last_call[1]} if last_call else None,
     }
 
 

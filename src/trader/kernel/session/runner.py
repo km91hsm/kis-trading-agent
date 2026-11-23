@@ -71,6 +71,7 @@ class SessionResult:
     fake: bool = False
     stages_written: list[str] = field(default_factory=list)
     result_text: str | None = None
+    run_id: int | None = None
 
 
 def is_fake() -> bool:
@@ -314,6 +315,7 @@ def _finish(
     duration_ms: int | None,
     error: str | None,
     num_turns: int | None = None,
+    run_result: dict | None = None,
 ) -> None:
     """agent_calls 행과 runs 행을 함께 닫는다."""
     calls.finish_call(
@@ -326,7 +328,7 @@ def _finish(
         error=error,
         num_turns=num_turns,
     )
-    runs.finish(conn, run_id, status, error=error)
+    runs.finish(conn, run_id, status, error=error, result=run_result)
 
 
 _LEGACY_LEAD = (
@@ -462,7 +464,7 @@ def run_session(
     else:
         logger.warning("토론이 비어 한 번 다시 띄웁니다(빠진 턴부터): %s", result.error)
     try:
-        return _run_session_once(spec, kind, ctx, **kw)
+        return _run_session_once(spec, kind, ctx, retry_of_run_id=result.run_id, **kw)
     except PipelineError as e:
         logger.warning("토론 실패 뒤 재실행 생략: %s", e)
         return result
@@ -478,6 +480,7 @@ def _run_session_once(
     claude_bin: Path | None = None,
     cancel: threading.Event | None = None,
     checkpoint_names: Sequence[str] = (),
+    retry_of_run_id: int | None = None,
 ) -> SessionResult:
     """LLM 세션 1회(`ctx` 는 `LaneContext`). 실패해도 체크포인트는 그대로 남아 재실행 시
     이어간다. 상한·감속·기동 전 단계 실패는 예외, 세션 실행 중 실패는 `ok=False` 결과."""
@@ -550,7 +553,9 @@ def _run_session_once(
                 conn, call_id, run_id, status="error", session_id="fake", cost=0.0,
                 duration_ms=elapsed_ms(), error=str(e),
             )  # fmt: skip
-            return SessionResult(ok=False, session_id="fake", fake=True, error=str(e))
+            return SessionResult(
+                ok=False, session_id="fake", fake=True, error=str(e), run_id=run_id
+            )
         _finish(
             conn, call_id, run_id, status="ok", session_id="fake", cost=0.0,
             duration_ms=elapsed_ms(), error=None,
@@ -562,6 +567,7 @@ def _run_session_once(
             duration_ms=elapsed_ms(),
             fake=True,
             stages_written=written,
+            run_id=run_id,
         )
 
     cwd: Path | None = None
@@ -650,7 +656,9 @@ def _run_session_once(
             conn, call_id, run_id, status="error", session_id=session_id, cost=None,
             duration_ms=elapsed_ms(), error=err,
         )  # fmt: skip
-        return SessionResult(ok=False, session_id=session_id, error=err, duration_ms=elapsed_ms())
+        return SessionResult(
+            ok=False, session_id=session_id, error=err, duration_ms=elapsed_ms(), run_id=run_id
+        )
 
     # 교차 토론 연구마다 Codex 두 턴씩 라운드 수만큼 더 걸린다 — 연구별 연장을 더한다
     timeout = settings.llm.timeout_for(kind.timeout_key) + sum(
@@ -698,14 +706,23 @@ def _run_session_once(
                 if policy["enabled"]:
                     if err := research_policy.completion_error(conn, settings, directory, scope):
                         return fail(err)
-        return _finish_session(conn, call_id, run_id, spec, data, proc, session_id, elapsed_ms)
+        retry_result = None
+        if retry_of_run_id is not None:
+            retry_result = {
+                "retry_of_run_id": retry_of_run_id,
+                "retry_mode": "with_codex" if codex_required else "claude_only",
+            }
+        return _finish_session(
+            conn, call_id, run_id, spec, data, proc, session_id, elapsed_ms, retry_result
+        )
     except Exception as e:  # noqa: BLE001 - 결과 처리 중 예외에도 running 행을 남기지 않는다
         logger.exception("세션 결과 처리 실패 %s", spec.market)
         return fail(f"세션 결과 처리 실패: {type(e).__name__}: {e}")
 
 
 def _finish_session(
-    conn, call_id, run_id, spec: SessionSpec, data: dict, proc, session_id: str, elapsed_ms
+    conn, call_id, run_id, spec: SessionSpec, data: dict, proc, session_id: str, elapsed_ms,
+    retry_result: dict | None,
 ) -> SessionResult:
     cost = data.get("total_cost_usd")
     duration = elapsed_ms()  # claude 의 duration_ms 는 마지막 턴 기준이라 파이썬 측 측정값을 쓴다
@@ -723,6 +740,7 @@ def _finish_session(
         duration_ms=duration,
         error=error,
         num_turns=data.get("num_turns"),
+        run_result=None if is_error else retry_result,
     )
     logger.info(
         "세션 %s %s: %s cost=%s dur=%sms",
@@ -740,4 +758,5 @@ def _finish_session(
         num_turns=data.get("num_turns"),
         error=error,
         result_text=result_text,
+        run_id=run_id,
     )
