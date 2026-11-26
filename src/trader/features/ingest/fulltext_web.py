@@ -235,7 +235,7 @@ _PARTIAL = re.compile(
 _BODY = (
     "[itemprop=articleBody],#dic_area,#articeBody,#articleBody,#articleBodyContents,"
     "#article-view-content-div,.article-body,.article_body,.article__body,.story-body,"
-    "[data-testid=article-body]"
+    ".article_view_sec .view_con .view_con_wrap,[data-testid=article-body]"
 )
 _REDIRECT = re.compile(r"""\s*(?:0(?:\.0+)?|1)\s*;\s*url\s*=\s*["']?([^"']+?)["']?\s*""", re.I)
 
@@ -366,10 +366,14 @@ def article_text(html, *, url=None):
         raise BodyUnavailable("partial_body")
     for element in soup.select(
         "script,style,nav,aside,footer,form,button,noscript,template,iframe,"
-        "[hidden],[aria-hidden=true],.advertisement,.related-articles"
+        "[hidden],[aria-hidden=true],.advertisement,.related-articles,.related_news,.related-news"
     ):
         element.decompose()
-    candidates = soup.select(_BODY)
+    # 같은 기사에 이미지 자리만 있는 빈 편집 영역과 본문 영역이 함께 올 수 있다.
+    candidates = [
+        tag for tag in soup.select(_BODY)
+        if "view_con_wrap" not in tag.get("class", ()) or tag.get_text(strip=True)
+    ]
     # 같은 본문 안의 이중 래퍼는 한 번만 읽는다. 여러 카드 중 임의의 하나를 고르지 않는다.
     parents = {id(tag) for tag in candidates}
     distinct = [tag for tag in candidates if not any(id(p) in parents for p in tag.parents)]

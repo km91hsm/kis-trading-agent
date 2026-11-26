@@ -323,3 +323,19 @@ def test_https_reader_verifies_the_publisher_with_bundled_root_certificates(monk
         assert len(actual.get_ca_certs()) > 1
     finally:
         web._verified_context.cache_clear()
+
+
+def test_publisher_body_keeps_last_paragraph_and_excludes_related_news_widget():
+    html = """<meta property="og:type" content="article"><div class="article_view_sec">
+    <div class="view_con"><div class="view_con_wrap"><img src="drawing.png"></div></div>
+    <div class="view_con"><div class="view_con_wrap"><p>합성 첫 문단.</p>
+    <p>합성 본문의 마지막 문단.</p></div></div>
+    <article class="related_news cf"><p>다른 기사 목록</p></article></div>"""
+    assert web.article_text(html) == "합성 첫 문단.\n\n합성 본문의 마지막 문단."
+
+
+def test_related_news_widget_alone_is_not_a_story_even_with_article_metadata():
+    html = """<meta property="og:type" content="article">
+    <article class="related_news"><p>다른 기사 목록</p></article>"""
+    with pytest.raises(web.BodyUnavailable, match="body_unavailable"):
+        web.article_text(html)
