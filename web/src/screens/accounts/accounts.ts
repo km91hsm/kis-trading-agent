@@ -1,5 +1,6 @@
 // 「계좌·보유」 통합 화면 순수 함수 — 원화·달러 합계와 환율 줄, 계좌 카드 행, 전역 재개의 실전 확인 대상.
 // 응답 정본: `features/accounts/overview.py`(account_rows·totals), `routes.py set_paused`(해제는 실전 auto 계좌 id 하나를 confirm).
+import Decimal from "decimal.js";
 import { fmtDate, fmtMoney, fmtUsd } from "../../lib/format";
 
 type Amount = string | number | null;
@@ -30,16 +31,16 @@ export type Account = {
   pending_approvals: number | null;
 };
 
+export type PnlBreakdown = { total: string; unrealized: string; realized: string };
+
 export type Totals = {
   krw: string;
   krwPnl: string;
-  krwUnrealized: string;
-  krwTotalPnl: string;
+  krwBreakdown: PnlBreakdown;
   krwScope: string;
   usd: string;
   usdPnl: string;
-  usdUnrealized: string;
-  usdTotalPnl: string;
+  usdBreakdown: PnlBreakdown;
   usdScope: string;
   fxLine: string | null;
   converted: string | null;
@@ -99,7 +100,7 @@ export type AccountCard = {
   paused: boolean;
   nav: string;
   dayPnl: string;
-  marketPnl: { market: Market; unrealized: string; total: string }[];
+  marketPnl: (PnlBreakdown & { market: Market })[];
   positions: number;
   pending: number;
 };
@@ -113,6 +114,18 @@ function signedMoney(v: Amount | undefined, currency: string): string {
   return s !== "—" && Number(v) > 0 ? `+${s}` : s;
 }
 
+/** 표시 단위로 반올림하기 전의 원장 금액에서 누적 실현분을 구한다. */
+function pnlBreakdown(pnl: Partial<MarketPnl> | undefined, currency: string): PnlBreakdown {
+  const holding = pnl?.unrealized_pnl;
+  const combined = pnl?.total_pnl;
+  const unrealized = signedMoney(holding, currency);
+  const total = signedMoney(combined, currency);
+  const realized = holding != null && combined != null && total !== "—" && unrealized !== "—"
+    ? signedMoney(new Decimal(combined).minus(holding).toString(), currency)
+    : "—";
+  return { total, unrealized, realized };
+}
+
 /** 날짜로 읽히면 `fmtDate`, 아니면(「11월 4일 종가」 같은 문구) 그대로. */
 function asOfText(asOf: string | null): string {
   if (!asOf) return "—";
@@ -123,13 +136,11 @@ export function totals(o: OverviewGroup, accounts?: Account[] | null): Totals {
   return {
     krw: moneyUnit(o.krw.nav, "KRW"),
     krwPnl: signedMoney(o.krw.day_pnl, "KRW"),
-    krwUnrealized: signedMoney(o.krw.unrealized_pnl, "KRW"),
-    krwTotalPnl: signedMoney(o.krw.total_pnl, "KRW"),
+    krwBreakdown: pnlBreakdown(o.krw, "KRW"),
     krwScope: scopeText(o.krw.accounts, accounts),
     usd: moneyUnit(o.usd.nav, "USD"),
     usdPnl: signedMoney(o.usd.day_pnl, "USD"),
-    usdUnrealized: signedMoney(o.usd.unrealized_pnl, "USD"),
-    usdTotalPnl: signedMoney(o.usd.total_pnl, "USD"),
+    usdBreakdown: pnlBreakdown(o.usd, "USD"),
     usdScope: scopeText(o.usd.accounts, accounts),
     fxLine: o.fx ? `적용 환율 ${o.fx.pair} ${fmtUsd(o.fx.rate)} (${asOfText(o.fx.as_of)})` : "환율 없음",
     converted: o.fx ? `환산 합계 ${moneyUnit(o.fx.converted_total, "KRW")}` : null,
@@ -153,7 +164,7 @@ export function cardRows(accounts: Account[]): AccountCard[] {
       marketPnl: markets.map((market) => {
         const pnl = a.pnl_by_market?.[market];
         const currency = market === "US" ? "USD" : "KRW";
-        return { market, unrealized: signedMoney(pnl?.unrealized_pnl, currency), total: signedMoney(pnl?.total_pnl, currency) };
+        return { market, ...pnlBreakdown(pnl, currency) };
       }),
       positions: a.positions_count ?? 0,
       pending: a.pending_approvals ?? 0,

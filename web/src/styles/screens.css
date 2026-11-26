@@ -165,8 +165,18 @@
   font-size: var(--text-sm);
   line-height: 1.6;
 }
-.account-pnl-line { display: block; }
-.account-pnl-line small { color: var(--fg-muted); }
+.account-pnl > summary { cursor: pointer; }
+.account-pnl > summary:hover { text-decoration: underline; }
+.account-pnl-parts {
+  display: grid;
+  gap: var(--space-1);
+  margin-block: var(--space-1);
+  padding-inline-start: var(--space-3);
+  color: var(--fg-muted);
+  font-size: var(--text-xs);
+  white-space: normal;
+}
+.account-pnl-parts span { white-space: nowrap; }
 [data-screen="accounts"] #overview .table { min-width: 66rem; }
 @media (max-width: 599px) {
   [data-screen="accounts"] #overview .row-card-fields { grid-template-columns: minmax(0, 1fr); }

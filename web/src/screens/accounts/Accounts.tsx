@@ -25,14 +25,29 @@ import {
   type FoSummary,
   type Overview,
   type OverviewGroup,
+  type PnlBreakdown,
 } from "./accounts.ts";
 
-function pnlCell(row: AccountCard, field: "unrealized" | "total") {
+function TotalPnl({ pnl, label }: { pnl: PnlBreakdown; label?: string }) {
+  const amount = label ? `${label} ${pnl.total}` : pnl.total;
+  if (pnl.total === "—" && pnl.unrealized === "—") return <span>{amount}</span>;
+  return (
+    <details className="account-pnl">
+      <summary>{amount}</summary>
+      <div className="account-pnl-parts">
+        <div>보유 평가손익 <span>{pnl.unrealized}</span></div>
+        <div>누적 실현손익 <span>{pnl.realized}</span></div>
+      </div>
+    </details>
+  );
+}
+
+function pnlCell(row: AccountCard) {
   if (!row.marketPnl.length) return "—";
   return row.marketPnl.map((pnl) => (
-    <span key={pnl.market} className="account-pnl-line">
-      {row.marketPnl.length > 1 && <small>{pnl.market} </small>}{pnl[field]}
-    </span>
+    <div key={pnl.market}>
+      <TotalPnl pnl={pnl} label={row.marketPnl.length > 1 ? pnl.market : undefined} />
+    </div>
   ));
 }
 
@@ -61,8 +76,7 @@ const ACCOUNT_COLUMNS: Column<AccountCard>[] = [
   },
   { key: "nav", label: "순자산", width: "14%", align: "num" },
   { key: "dayPnl", label: "당일 손익", width: "13%", align: "num" },
-  { key: "unrealized", label: "보유 평가손익", width: "14%", align: "num", render: (c) => pnlCell(c, "unrealized") },
-  { key: "total", label: "전체 손익", width: "14%", align: "num", render: (c) => pnlCell(c, "total") },
+  { key: "total", label: "전체 손익", width: "28%", align: "num", render: pnlCell },
   { key: "positions", label: "보유", width: "5%", align: "num", render: (c) => `${c.positions}종목` },
   {
     key: "pending", label: "승인 대기", width: "7%", align: "chip",
@@ -214,15 +228,13 @@ function CurrencyTotals({ data, accounts }: { data: OverviewGroup; accounts: Acc
         <span className="kpi-label">원화 합계 · 순자산 집계 {t.krwScope}</span>
         <span className="kpi-value num">{t.krw}</span>
         <span className="kpi-sub num">당일 손익 {t.krwPnl}</span>
-        <span className="kpi-sub num">보유 평가손익 {t.krwUnrealized}</span>
-        <span className="kpi-sub num">전체 손익 {t.krwTotalPnl}</span>
+        <div className="kpi-sub num"><TotalPnl pnl={t.krwBreakdown} label="전체 손익" /></div>
       </div>
       <div className="kpi" data-kpi="usd">
         <span className="kpi-label">달러 합계 · 순자산 집계 {t.usdScope}</span>
         <span className="kpi-value num">{t.usd}</span>
         <span className="kpi-sub num">당일 손익 {t.usdPnl}</span>
-        <span className="kpi-sub num">보유 평가손익 {t.usdUnrealized}</span>
-        <span className="kpi-sub num">전체 손익 {t.usdTotalPnl}</span>
+        <div className="kpi-sub num"><TotalPnl pnl={t.usdBreakdown} label="전체 손익" /></div>
       </div>
       <div className="kpi" data-kpi="fx">
         <span className="kpi-label">참고 · 합계 계산에 쓰지 않음</span>

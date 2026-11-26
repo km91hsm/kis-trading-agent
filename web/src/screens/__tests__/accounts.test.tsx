@@ -59,7 +59,7 @@ const bodyOf = (c: { init?: RequestInit }) => JSON.parse(String(c.init!.body));
 const dialog = () => document.querySelector('[role="dialog"]') as HTMLElement;
 
 describe("계좌·보유 통합 화면", () => {
-  test("환경별 원화·달러에 당일, 보유와 전체 손익을 각각 표시한다", async () => {
+  test("환경·통화별 전체 손익을 펼치면 보유분과 누적 실현분을 확인할 수 있다", async () => {
     const { paper, real } = fixtureOverview().by_env;
     await mount(routes({ "GET /api/accounts/overview": fixtureOverview({ by_env: {
       paper: {
@@ -70,36 +70,53 @@ describe("계좌·보유 통합 화면", () => {
       real: { ...real, krw: { ...real.krw, unrealized_pnl: 0, total_pnl: "0" } },
     } }) }));
     const kpi = (env: string, currency: string) =>
-      section("overview").querySelector(`[data-overview-env="${env}"] [data-kpi="${currency}"]`)!.textContent;
-    expect(kpi("paper", "krw")).toContain("당일 손익 +120,000원");
-    expect(kpi("paper", "krw")).toContain("보유 평가손익 +3,000원");
-    expect(kpi("paper", "krw")).toContain("전체 손익 -700원");
-    expect(kpi("paper", "usd")).toContain("보유 평가손익 -$2.75");
-    expect(kpi("paper", "usd")).toContain("전체 손익 —");
-    expect(kpi("real", "krw")).toContain("보유 평가손익 0원");
-    expect(kpi("real", "krw")).toContain("전체 손익 0원");
-    expect(kpi("real", "usd")).toContain("보유 평가손익 —");
-    expect(kpi("real", "usd")).toContain("전체 손익 —");
+      section("overview").querySelector(`[data-overview-env="${env}"] [data-kpi="${currency}"]`)!;
+    const krw = kpi("paper", "krw");
+    expect(krw.textContent).toContain("당일 손익 +120,000원");
+    const details = krw.querySelector("details");
+    expect(details?.open).toBe(false);
+    const summary = details!.querySelector("summary")!;
+    expect(summary.textContent).toBe("전체 손익 -700원");
+    summary.click();
+    expect(details!.open).toBe(true);
+    expect(details!.textContent).toContain("보유 평가손익 +3,000원");
+    expect(details!.textContent).toContain("누적 실현손익 -3,700원");
+    const usd = kpi("paper", "usd").querySelector("details")!;
+    expect(usd.open).toBe(false);
+    expect(usd.querySelector("summary")!.textContent).toBe("전체 손익 —");
+    usd.querySelector("summary")!.click();
+    expect(usd.textContent).toContain("보유 평가손익 -$2.75");
+    expect(usd.textContent).toContain("누적 실현손익 —");
+    expect(kpi("real", "krw").textContent).toContain("누적 실현손익 0원");
+    expect(kpi("real", "usd").textContent).toContain("전체 손익 —");
+    summary.click();
+    expect(details!.open).toBe(false);
   });
 
-  test("혼합 계좌는 두 통화 손익을 분리하고 옛 응답의 단일 계좌는 미확인으로 표시한다", async () => {
+  test("계좌 표의 전체 손익은 시장별로 펼쳐지며 옛 응답은 미확인으로 남는다", async () => {
     const [paper, real] = fixtureAccounts();
     await mount(routes({ "GET /api/accounts": [
       { ...paper, pnl_by_market: {
         KR: { unrealized_pnl: 0, total_pnl: "2300" },
-        US: { unrealized_pnl: "-2.75", total_pnl: null },
+        US: { unrealized_pnl: "18.126", total_pnl: "20.131" },
       } },
       { ...real, markets: ["US"], currency: "USD" },
     ] }));
     const table = section("overview").querySelector("table")!;
     const headings = Array.from(table.tHead!.rows[0].cells, (c) => c.textContent);
-    const start = headings.indexOf("당일 손익");
-    expect(headings.slice(start, start + 3)).toEqual(["당일 손익", "보유 평가손익", "전체 손익"]);
+    const total = headings.indexOf("전체 손익");
+    expect(headings[total - 1]).toBe("당일 손익");
+    expect(headings).not.toContain("보유 평가손익");
     const [mixed, legacy] = Array.from(table.tBodies[0].rows);
-    expect(mixed.cells[start + 1].textContent).toMatch(/KR\s*0원\s*US\s*-\$2\.75/);
-    expect(mixed.cells[start + 2].textContent).toMatch(/KR\s*\+2,300원\s*US\s*—/);
-    expect(legacy.cells[start + 1].textContent).toBe("—");
-    expect(legacy.cells[start + 2].textContent).toBe("—");
+    const [kr, us] = Array.from(mixed.cells[total].querySelectorAll("details"));
+    expect(kr.querySelector("summary")!.textContent).toBe("KR +2,300원");
+    expect(us.querySelector("summary")!.textContent).toBe("US +$20.13");
+    us.querySelector("summary")!.click();
+    expect(us.open).toBe(true);
+    expect(kr.open).toBe(false);
+    expect(us.textContent).toContain("보유 평가손익 +$18.13");
+    expect(us.textContent).toContain("누적 실현손익 +$2.01");
+    expect(legacy.cells[total].textContent).toBe("—");
   });
 
   test.each(["positions", "orders"] as const)("%s 갱신 시 합계와 계좌 행 모두 최신 자료를 읽는다", async (key) => {
