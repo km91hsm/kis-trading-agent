@@ -565,11 +565,17 @@ def checkpoint_read(
     if isinstance(out, dict):
         out = _compact_section(section, out)
         errors = [e for e in data.get("errors", []) if e.startswith(section + ".")]
+        context = tooling.compact_context(data)
+        saveticker = _section_data(context.get("saveticker"))
+        if not context.get("news_evidence") and not (
+            isinstance(saveticker, dict) and saveticker.get("report_evidence")
+        ):
+            context = _shrink(context, 2_000)
         out = {
             **out,
             "input_errors": errors,
             "meta": data.get("meta"),
-            "input_context": _shrink(tooling.compact_context(data), 2_000),
+            "input_context": context,
         }
         if section in ("fundamental", "sentiment"):  # 에이전트 md: "함께 오는 quote 는 현재가다"
             out["quote"] = (body.get("technical") or {}).get("quote")

@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -33,14 +34,20 @@ from urllib.parse import urlsplit
 from trader.features.saveticker.dom import identity
 from trader.features.saveticker.paths import DEFAULT_DIR as DEFAULT_DIR  # 재노출
 from trader.features.saveticker.paths import resolve_dir as resolve_dir  # 재노출
+from trader.features.saveticker.report_store import research_reports
 from trader.features.saveticker.settings import load_cfg
 from trader.kernel.config import KST
 from trader.kernel.config.errors import ConfigError
+from trader.kernel.ledger.names import kr_ticker_code as kr_ticker_code
+from trader.kernel.ledger.names import matches_finding, official_name_pattern
+from trader.kernel.ledger.names import tickers_by_market as tickers_by_market
 
 logger = logging.getLogger("trader.features.saveticker")
 
 NEWS_STREAMS = ("news_all", "news_reports")
 REPORT_EXCERPT_CHARS = 1500
+REPORT_FINDINGS_PER_KIND = 3
+TICKER_REPORTS = 3
 SUMMARY_CHARS = 300
 JSONL_DAYS = 3  # 뉴스 적재는 최근 N일 폴더만 다시 읽는다(URL 해시로 멱등)
 CALENDAR_BACK_DAYS = 1
@@ -49,7 +56,6 @@ CALENDAR_AHEAD_DAYS = 7
 # 일정이라 오래된 관측도 쓸모가 있어 2주
 STALE_AFTER = timedelta(hours=1)
 STALE_AFTER_BY_PREFIX = (("calendar_", timedelta(days=14)), ("news_reports", timedelta(days=1)))
-_KR_CODE = re.compile(r"[0-9]{6}|[A-Z0-9]{6}\.KR")
 _DISPLAYED = re.compile(r"^(\d{4})\.\s*(\d{1,2})\.\s*(\d{1,2})\.\s*(\d{1,2}):(\d{2})$")
 
 
@@ -85,26 +91,6 @@ def published_at_of(item: dict) -> str | None:
             return None
     iso = _parse_dt(shown)
     return iso.isoformat() if iso else None
-
-
-def kr_ticker_code(ticker: str) -> str | None:
-    """세이브티커 국내 종목 태그를 조회용 코드로 바꾼다."""
-    symbol = ticker.strip().upper()
-    return symbol.removesuffix(".KR") if _KR_CODE.fullmatch(symbol) else None
-
-
-def tickers_by_market(item: dict) -> dict[str, list[str]]:
-    """원문 티커를 시장별 조회 코드로 바꾼다. 티커 없는 거시·속보는 두 시장에 싣는다."""
-    codes: dict[str, set[str]] = {"KR": set(), "US": set()}
-    for value in item.get("tickers") or []:
-        ticker = str(value or "").strip().upper()
-        if not ticker:
-            continue
-        if kr_code := kr_ticker_code(ticker):
-            codes["KR"].add(kr_code)
-        else:
-            codes["US"].add(ticker)
-    return {m: sorted(ts) for m, ts in codes.items() if ts} or {"KR": [], "US": []}
 
 
 def markets_of(item: dict) -> list[str]:
@@ -174,6 +160,28 @@ def read_news_items(root: Path, *, today: date, days: int = JSONL_DAYS) -> list[
                     "_stream": row.get("stream"),
                 }
     return list(latest.values())
+
+
+def article_revisions(root: Path, *, since: datetime, asof: datetime, after: int) -> list[dict]:
+    path = root.resolve() / "data/feed.sqlite3"
+    if path.resolve() != path or not path.is_file():
+        return []
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=3)) as db:
+        rows = db.execute(
+            """
+            SELECT r.seq,r.received_at,r.payload,(
+                SELECT MIN(p.received_at) FROM revisions p
+                WHERE p.stream='news_all' AND p.item_id=r.item_id
+            ) AS first_received_at
+            FROM revisions r WHERE r.stream='news_all' AND r.seq>? AND r.received_at BETWEEN ? AND ?
+            ORDER BY r.seq LIMIT 2000
+        """,
+            (after, since.astimezone(UTC).isoformat(), asof.astimezone(UTC).isoformat()),
+        )
+        return [
+            {**json.loads(payload), "seq": seq, "received_at": stamp, "first_received_at": first}
+            for seq, stamp, payload, first in rows
+        ]
 
 
 def read_completed_news(root: Path, *, since: datetime, asof: datetime) -> list[dict]:
@@ -406,8 +414,67 @@ def _quote_rows(items: list[dict], *, with_turnover: bool = False) -> list[dict]
     return out
 
 
-def snapshot(root: Path | None, *, asof: datetime, market: str | None = None) -> dict | None:
-    """세션 입력용 요약(토큰 절약: 항목 수 그대로, 필드만 고른다). 폴더가 없으면 None."""
+def _report_evidence(
+    root: Path,
+    asof: datetime,
+    market: str | None,
+    ticker: str | None,
+    ticker_name: str | None,
+) -> dict[str, list[dict]]:
+    """시장에는 최신 분석 한 부, 종목에는 직접 언급한 최근 문서의 근거를 종류별로 싣는다."""
+    name_pattern = official_name_pattern(ticker, market, ticker_name)
+    candidates: dict[str, list[tuple[dict, dict]]] = {}
+    documents = 0
+    for report in research_reports(root, asof=asof):
+        matched = False
+        for row in sorted(report["findings"], key=lambda r: r["pages"][0]):
+            if matches_finding(row, market, ticker, name_pattern):
+                candidates.setdefault(row["kind"], []).append((report, row))
+                matched = True
+        if matched:
+            documents += 1
+            if ticker is None or documents >= TICKER_REPORTS:
+                break
+
+    grouped = {}
+    for kind, rows in candidates.items():
+        # 긴 PDF는 초반·중간·후반의 근거를 남긴다. 먼저 시장·종목을 골라야 뒤쪽 종목도 찾는다.
+        if len(rows) > REPORT_FINDINGS_PER_KIND:
+            rows = [rows[0], rows[len(rows) // 2], rows[-1]]
+        bucket = []
+        for report, row in rows:
+            # 같은 PDF를 재분석해 목록 순서가 바뀌어도 같은 근거는 같은 ID로 인용한다.
+            content = json.dumps(
+                [kind, row["pages"], sorted(row["tickers"]), row["text"]],
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            digest = hashlib.sha256(content.encode()).hexdigest()[:12]
+            source_id = f"saveticker.report.{report['sha256']}.p{row['pages'][0]}.{digest}"
+            bucket.append(
+                {
+                    "source_id": source_id,
+                    "report_date": report["report_date"],
+                    "page_count": report["page_count"],
+                    "pages": row["pages"],
+                    "text": row["text"],
+                    "tickers": row["tickers"],
+                    **({"matched_name": ticker_name} if ticker and not row["tickers"] else {}),
+                }
+            )
+        grouped[kind] = bucket
+    return grouped
+
+
+def snapshot(
+    root: Path | None,
+    *,
+    asof: datetime,
+    market: str | None = None,
+    ticker: str | None = None,
+    ticker_name: str | None = None,
+) -> dict | None:
+    """시장 요약 또는 종목에 맞는 리포트 근거를 함께 조립한다. 폴더가 없으면 None."""
     if root is None or not available(root):
         return None
     cutoff = asof.astimezone(UTC)
@@ -466,6 +533,12 @@ def snapshot(root: Path | None, *, asof: datetime, market: str | None = None) ->
     }
 
     gaps = [f"stale:{stream}" for stream in sorted(stale)]
+    try:
+        result["report_evidence"] = _report_evidence(root, cutoff, market, ticker, ticker_name)
+    except (sqlite3.Error, OSError, ValueError, KeyError, TypeError, IndexError) as error:
+        logger.warning("PDF 분석 근거 읽기 실패: %s", type(error).__name__)
+        result["report_evidence"] = {}
+        gaps.append("saveticker.report_evidence: PDF 분석 근거를 읽을 수 없음")
     gaps.extend(
         f"stream:{k}:{v}"
         for k, v in (result["streams_status"] or {}).items()
@@ -489,7 +562,9 @@ def snapshot(root: Path | None, *, asof: datetime, market: str | None = None) ->
     return result
 
 
-def for_ticker(snap: dict | None, ticker: str, *, market: str | None = None) -> dict | None:
+def for_ticker(
+    snap: dict | None, ticker: str, *, market: str | None = None, ticker_name: str | None = None,
+) -> dict | None:
     """종목 세션 분위기 절: 이 종목이 등장하는 TOP5·상승/하락·거래대금 행 + 시장 지수."""
     if not snap:
         return None
@@ -507,6 +582,8 @@ def for_ticker(snap: dict | None, ticker: str, *, market: str | None = None) -> 
             snap["community_top5"] = []
             snap["data_gaps"] = [*(snap.get("data_gaps") or []), "KR rankings unavailable"]
     t = ticker.upper()
+    scope = market or snap.get("market")
+    name_pattern = official_name_pattern(t, scope, ticker_name)
 
     def hits(rows: list[dict]) -> list[dict]:
         return [r for r in rows if t in [str(x).upper() for x in r.get("tickers") or []]]
@@ -526,6 +603,11 @@ def for_ticker(snap: dict | None, ticker: str, *, market: str | None = None) -> 
         },
         "observed_at": snap.get("observed_at"),
         "mentions": {k: v for k, v in mentions.items() if v},
+        "report_evidence": {
+            kind: relevant
+            for kind, rows in (snap.get("report_evidence") or {}).items()
+            if (relevant := [r for r in rows if matches_finding(r, scope, t, name_pattern)])
+        },
         "index": snap.get("index") or [],
         "note": (
             "mentions가 비어 있어도 미수집·지연·부분수집일 수 있어 순위 미진입을 뜻하지 않는다. "

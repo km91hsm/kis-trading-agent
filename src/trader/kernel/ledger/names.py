@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import sqlite3
 from pathlib import Path
 
@@ -57,3 +58,70 @@ def display(conn: sqlite3.Connection | None, cache_dir: Path, market: str, ticke
     except Exception as e:  # noqa: BLE001
         logger.debug("종목명 조회 실패 %s %s: %s", market, ticker, e)
         return label(ticker, None)
+
+
+_KR_CODE = re.compile(r"[0-9]{6}|[A-Z0-9]{6}\.KR")
+
+
+def kr_ticker_code(ticker: str, *, market: str | None = None) -> str | None:
+    """세이브티커 국내 종목 태그를 조회용 코드로 바꾼다."""
+    symbol = ticker.strip().upper()
+    if _KR_CODE.fullmatch(symbol):
+        return symbol.removesuffix(".KR")
+    # 국내 원장은 영숫자 종목도 접미사 없이 저장한다. 수집 시장이 확인된 행에서만 복구한다.
+    if market == "KR" and re.fullmatch(r"[A-Z0-9]{6}", symbol) and any(c.isdigit() for c in symbol):
+        return symbol
+    return None
+
+
+def tickers_by_market(item: dict) -> dict[str, list[str]]:
+    """원문 티커를 시장별 조회 코드로 바꾼다. 티커 없는 거시·속보는 두 시장에 싣는다."""
+    codes: dict[str, set[str]] = {"KR": set(), "US": set()}
+    for value in item.get("tickers") or []:
+        ticker = str(value or "").strip().upper()
+        if not ticker:
+            continue
+        if kr_code := kr_ticker_code(ticker, market=item.get("market")):
+            codes["KR"].add(kr_code)
+        else:
+            codes["US"].add(ticker)
+    return {m: sorted(ts) for m, ts in codes.items() if ts} or {"KR": [], "US": []}
+
+
+def official_name_pattern(
+    ticker: str | None,
+    market: str | None,
+    name: str | None,
+) -> re.Pattern | None:
+    """수집한 전체 공식명만 사용한다. 코드 대체값과 짧은 영문 약칭은 제외한다."""
+    if not ticker or market not in ("KR", "US") or not name:
+        return None
+    name = name.strip()
+    if (
+        len(name) < 2
+        or name.casefold() == ticker.casefold()
+        or re.fullmatch(r"[A-Za-z]{1,3}", name)
+    ):
+        return None
+    full_name = r"\s+".join(re.escape(word) for word in name.split())
+    # 조사 뒤도 단어 경계여야 '삼성전자우'·'삼성전자서비스' 등이 원주로 들어오지 않는다.
+    particles = r"(?:에서는|에서|으로|에게|까지|부터|보다|처럼|[은는이가을를의와과에도만로])?"
+    return re.compile(rf"(?<!\w){full_name}{particles}(?!\w)", re.IGNORECASE)
+
+
+def matches_finding(
+    row: dict,
+    market: str | None,
+    ticker: str | None,
+    name_pattern: re.Pattern | None,
+) -> bool:
+    by_market = tickers_by_market(row)
+    if market and market not in by_market:
+        return False
+    if ticker is None:
+        return True
+    code = kr_ticker_code(ticker) or ticker.strip().upper()
+    if name_pattern and not row.get("tickers"):
+        return bool(name_pattern.search(row["text"]))
+    markets = [market] if market else by_market
+    return any(code in by_market[key] for key in markets)

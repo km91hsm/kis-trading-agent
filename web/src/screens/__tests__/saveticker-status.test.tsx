@@ -2,7 +2,8 @@ import { act } from "react";
 import { describe, expect, test } from "vitest";
 import { SavetickerStatus } from "../system/SavetickerStatus";
 import type { CollectionState, SavetickerResp } from "../system/system";
-import { render } from "../../test/render";
+import { installFakeFetch } from "../../test/fakeFetch";
+import { flush, render } from "../../test/render";
 
 function fixture(state: CollectionState = "normal"): SavetickerResp {
   return {
@@ -15,6 +16,33 @@ function fixture(state: CollectionState = "normal"): SavetickerResp {
 }
 
 describe("수집 상세 상태", () => {
+  test("PDF 분석을 펼치면 완료 수와 근거 원문 페이지가 연결된다", async () => {
+    const sha = "a".repeat(64);
+    const doc = { sha256: sha, report_date: "2026-11-20", page_count: 22 };
+    const ff = installFakeFetch({ "GET /api/system/saveticker/reports": {
+      counts: { total: 2, done: 1, running: 0, failed: 0, pending: 1 },
+      enabled: true, local_pdf: true, original_available: true, documents: [doc], selected: { ...doc,
+        findings: [{ kind: "risk", text: "합성 위험 근거", pages: [21], tickers: ["DEMO"] }],
+      },
+    } });
+    try {
+      const { container } = render(<SavetickerStatus s={fixture()} />);
+      const summary = Array.from(container.querySelectorAll("summary")).find(
+        (el) => el.textContent?.includes("PDF 전문 분석"),
+      );
+      expect(summary).toBeTruthy();
+      await act(async () => {
+        summary!.click();
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      });
+      await flush();
+      expect(container.textContent).toContain("완료 1");
+      expect(container.textContent).toContain("합성 위험 근거");
+      expect(container.querySelector('a[href$="#page=21"]')?.getAttribute("href"))
+        .toBe(`/api/system/saveticker/reports/${sha}/pdf#page=21`);
+    } finally { ff.restore(); }
+  });
+
   test("지난 달력과 활성 여부 미확정 항목을 현재 지연으로 표시하지 않는다", () => {
     const s = fixture();
     s.streams = [

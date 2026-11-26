@@ -6,6 +6,7 @@ kis:
   investor_days: 20
 
 news:
+  fulltext_from: null  # 신규 기사 전문 분석을 시작할 시각(시간대 포함). 비어 있으면 끔
   enabled: true
   google_rss: true     # 키 불필요
   naver: true          # NAVER_CLIENT_ID/SECRET 필요, 없으면 건너뜀
@@ -54,5 +55,7 @@ saveticker:
   dir: state/external/saveticker
   # false 면 브라우저 수집을 하지 않는다(이미 쌓인 데이터는 계속 읽는다)
   collect: true
+  # 새 PDF와 수정본을 Codex 구독으로 전문 분석
+  analyze_reports: false
   # 수집 데이터 보존 일수(3~365)
   retention_days: 30

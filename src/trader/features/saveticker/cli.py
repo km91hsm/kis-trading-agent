@@ -1,10 +1,11 @@
 """SaveTicker 전용 CLI. 수집은 Chrome 확장이 하고, 이 CLI 는 조회·확장 설치·등록·계속 복구용
 로그인 정보 저장만 한다.
-브로커·LLM·거래 데몬을 실행하지 않는다."""
+reports analyze는 보관한 PDF를 Codex로 분석한다."""
 
 from __future__ import annotations
 
 import json
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -85,6 +86,39 @@ def export_cmd():
     """SQLite에서 JSONL·최신 파일·상태를 재생성한다."""
     Store(root()).export()
     _print({"ok": True, "root": str(root())})
+
+
+reports_app = typer.Typer(help="수집한 PDF 전문 분석", no_args_is_help=True)
+app.add_typer(reports_app, name="reports")
+
+
+@reports_app.command("status")
+def reports_status():
+    """다운로드한 고유 PDF와 전문 분석 상태를 집계한다."""
+    from trader.features.saveticker.report_store import report_status
+
+    _print(report_status(home()))
+
+
+@reports_app.command("analyze")
+def reports_analyze(limit: int = typer.Option(1, min=1, help="이번에 분석할 최대 PDF 수")):
+    """미처리 PDF를 최신순으로 분석한다. Codex 구독을 사용하며 한 건마다 결과를 출력한다."""
+    from trader.features.saveticker.job import process_next_report
+    from trader.kernel.cli.boot import boot
+
+    folder = home()
+    runtime = boot(settings=True, conn=True)
+    failed = False
+    with closing(runtime.conn) as conn:
+        for _ in range(limit):
+            outcome = process_next_report(folder, conn=conn, settings=runtime.settings)
+            _print(outcome)
+            if outcome["status"] == "failed":
+                failed = True
+            elif outcome["status"] != "done":
+                break
+    if failed:
+        raise typer.Exit(1)
 
 
 extension_app = typer.Typer(help="일반 Chrome 상시 수집 확장 설치·등록", no_args_is_help=True)

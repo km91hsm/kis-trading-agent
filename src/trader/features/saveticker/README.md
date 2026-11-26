@@ -9,6 +9,12 @@
 - 리더(`reader.py`)가 같은 폴더를 읽어 뉴스 항목·종목 TOP5·지수·순위·캘린더·리포트 발췌를 돌려준다(`snapshot`, `upcoming`, `for_ticker`, `read_news_items`).
 - 데몬 잡 `saveticker`(60초, heavy 밖)는 아무 프로세스도 띄우지 않는다. 확장이 등록돼 있으면(`automation.registered`) 수집기 감시(`automation.monitor` — Native host 생존·`runner*.json`·`status.json` 갱신 지연)가 판정한 장애·복구를 텔레그램(`messages.saveticker_health`)으로 한 번씩 보내고, 운영일 1회 `Store.prune(retention_days)` 를 한다. teardown 없음.
 
+## PDF 전문 분석
+
+`sources.yaml`의 `saveticker.analyze_reports`를 켜면 데몬이 수집한 PDF를 최신순으로 한 건씩 판독한다. Codex 구독에 각 페이지 본문과 페이지 이미지를 전달한다. PDF의 SHA-256이 같은 재수집은 완료 결과를 재사용하고, 내용이 바뀐 PDF는 새로 분석한다. 분석 시각과 출처 페이지를 별도 SQLite 파일에 보관하고 시장·종목 입력은 판단 시각에 확인할 수 있었던 근거를 사용한다.
+
+`trader saveticker reports status`로 완료·실패·대기를 확인한다. `trader saveticker reports analyze --limit 5`는 보관한 PDF를 최대 5개 분석한다. 웹의 **설정·운영 → 데이터 수집 → PDF 전문 분석**에서 날짜별 근거를 보거나 이 PC에서 원문 페이지를 열 수 있다.
+
 ## 웹 (M11, `routes.py`)
 
 - `GET /system/saveticker`(옛 `system.saveticker_status`, 토큰 없음): `configured`(확장 Native host 등록 여부) + `web_status.read_status`(Native host 연결 상태 `service`·`blocked`·`reason_text`·작업별 `lanes`·`health`·스트림별 `streams`·`summary`·`recovery{state,text}`). 계정·값은 돌려주지 않는다. Native host 가 2분 안에 기록하지 않았거나 잠금을 쥐지 않으면 `waiting_chrome`.

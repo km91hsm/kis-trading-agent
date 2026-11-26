@@ -26,6 +26,12 @@
 - 유니버스·섹터의 교차 필드 검증은 `load_universe`·`load_sectors` 가 전체 모델로 한다. 커널 섹션 등록은 템플릿 로드·키 검증용이다.
 - 코드는 `kernel/`, 자기 자신, `saveticker.api` 만 import 한다(3층 규칙). 외부 사이트 원문은 fixture 로 커밋하지 않는다(합성 데이터).
 
+## 기사 전문 분석
+
+`news.fulltext_from`은 최초 수신 시각의 하한이다. 구글 뉴스 RSS·네이버 검색의 시장/종목 기사와 세이브티커의 본문 개정을 `state/news-fulltext/`에 보관한다. 수집 작업은 허용된 발행처 원문을 확인하고, 분석 작업은 확보한 본문을 기사별로 묶어 기존 Codex 구독 호출 한도 안에서 처리한다. 긴 기사도 마지막 문단까지 전달한다. 재시도 시점과 출처별 본문 대기 사유는 **뉴스·공시 → 기사 전문 분석**에서 확인한다.
+
+분석된 판본과 시각에 맞는 요약·영향·위험·원문 인용은 시장, 후보 발굴, 종목별 분석 입력에 연결한다. 로컬 화면에서 ‘분석에 쓴 전문’을 누르면 해당 판본의 보관 본문을 읽을 수 있다.
+
 ## 테스트
 
 `tests/features/ingest/` — 수집기 모듈별 `test_*`(`test_news_store`, `test_dart`, `test_edgar`, `test_macro`, `test_inputs` 등), 설정·유니버스(`test_settings`, `test_universe`), 마이그레이션(`test_migrations`), CLI(`test_cli`), 데몬 잡(`test_job`: 등록·시장 격리·prune·훅 실패 격리·세이브티커 적재), feature·공개면(`test_feature`, `test_public_api`). HTTP 는 respx 로 막고 fixture 는 합성 데이터(`fixtures/`).

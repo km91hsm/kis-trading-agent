@@ -171,6 +171,14 @@ def build_inputs(
         macro_news = [
             i for i in items if not (i.get("published_at") and str(i["published_at"]) > cutoff_iso)
         ][:MACRO_NEWS_ITEMS]
+        if sources_cfg and sources_cfg.news.fulltext_from is not None:
+            try:
+                ingest.observe_collected(
+                    macro_news, market=market, since=sources_cfg.news.fulltext_from,
+                    asof=now(), conn=conn,
+                )
+            except Exception as exc:  # noqa: BLE001 - 원문 분석 대기열은 기존 시장 뉴스와 격리
+                errors["news_evidence"] = f"기사 전문 분석 대기열 등록 실패 ({type(exc).__name__})"
     except _StoreHit:
         pass
     except Exception as e:  # noqa: BLE001
@@ -264,6 +272,9 @@ def build_inputs(
         "index": index,
         "macro": macro,
         "macro_news": macro_news,
+        "news_evidence": ingest.news_evidence(
+            (sources_cfg or ingest.SourcesConfig()).news, market=market, asof=asof, gaps=gaps,
+        ),
         "market_notes": notes,
         "hedge": {
             "state": regime.get("state"),

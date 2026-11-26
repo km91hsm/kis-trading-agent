@@ -83,6 +83,14 @@ def _read_codex_limits(settings, now: datetime) -> dict:
     return codex_usage.read_limits(_cfg(settings).bin, now=now)
 
 
+def observe_codex_limits(settings, now: datetime) -> dict:
+    """Codex 사용률을 조회한다. 관측할 수 없으면 기존 정책대로 상한만 적용한다."""
+    try:
+        return _read_codex_limits(settings, now) or {}
+    except Exception:
+        return {}
+
+
 def codex_allowance(
     conn, settings, *, now: datetime, need: int = 1, limits: dict | None = None, probe: bool = True
 ) -> tuple[bool, str | None]:
@@ -94,15 +102,17 @@ def codex_allowance(
     used = calls_today(conn, now)
     if used + need > cap:
         return False, f"Codex 오늘 호출 상한({cap}) — 사용 {used}회, 이번 분석에 {need}회 필요"
+    return usage_allowance(conn, settings, now=now, limits=limits, probe=probe)
+
+
+def usage_allowance(conn, settings, *, now, limits=None, probe=True) -> tuple[bool, str | None]:
+    """5시간·7일 사용률 설정으로 호출 가능 여부와 사유를 판정한다."""
     if not throttle_enabled(conn, settings)[0] or os.environ.get("FAKE_CLAUDE") == "1":
         return True, None
     if limits is None:
         if not probe:
             return True, None
-        try:
-            limits = _read_codex_limits(settings, now) or {}
-        except Exception:  # noqa: BLE001 — 읽지 못하면 막지 않는다(Claude 쪽과 같은 원칙)
-            return True, None
+        limits = observe_codex_limits(settings, now)
     if limits.get("status") != "ready":
         return True, None
     hard = float(_cfg(settings).hard_pct)

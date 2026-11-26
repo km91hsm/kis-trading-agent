@@ -23,6 +23,7 @@ ROOTS = (
     "fundamental",
     "sentiment",
     "news",
+    "news_evidence",
     "macro",
     "events",
     "blog_posts",
@@ -115,7 +116,9 @@ def public_context(data: dict) -> dict:
     context = {key: data[key] for key in ROOTS if key in data}
     nm = data.get("news_macro")
     if isinstance(nm, dict):
-        context.update({key: nm[key] for key in ("news", "macro", "events") if key in nm})
+        context.update({
+            key: nm[key] for key in ("news", "news_evidence", "macro", "events") if key in nm
+        })
     sentiment = data.get("sentiment")
     if not isinstance(sentiment, dict):
         return context
@@ -171,6 +174,13 @@ def _entries(value, path, inherited=None):
             if isinstance(row, dict):
                 yield f"{path}:{i}", row, meta
     elif isinstance(data, dict) and data:
+        if path == "saveticker" and isinstance(data.get("report_evidence"), dict):
+            yield path, data, meta
+            for kind in ("outlook", "sector", "ticker", "metric", "risk"):
+                findings = data["report_evidence"].get(kind)
+                if isinstance(findings, list):
+                    yield from _entries(findings, f"{path}.report.{kind}", meta)
+            return
         lists = [
             key
             for key in ("stock", "macro", "posts", "recent", "upcoming", "items")

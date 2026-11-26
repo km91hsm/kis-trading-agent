@@ -104,7 +104,7 @@ def build_inputs(
     싣고 `intraday_round`(오늘 n번째) 를 붙이며 `recent_picks` 맨 앞에 오늘 이미 분석·발굴한
     종목(`analyzed_today`)을 넣는다. 파일은 `_discovery_inputs`(도구가 읽는 자리)와 사본
     `_discovery_inputs_r<n>` 둘."""
-    cfg = news_cfg or NewsCfg()
+    cfg = news_cfg or getattr(sources_cfg, "news", None) or NewsCfg()
     names = cache_names or {}
     try:
         sectors = ingest_api.load_sectors()
@@ -164,6 +164,7 @@ def build_inputs(
                     "movers",
                     "community_top5",
                     "report",
+                    "report_evidence",
                     "stale",
                     "streams_status",
                     "data_gaps",
@@ -207,6 +208,10 @@ def build_inputs(
         "asof": asof.isoformat(),
         "universe": uni,
         "news": news_rows,
+        "news_evidence": ingest_api.news_evidence(
+            cfg, market=market, asof=asof, gaps=gaps,
+            urls={r["url"] for r in news if r.get("url")} if intraday_news is not None else None,
+        ),
         "market_notes": notes,
         "regime": {"state": reg.get("state") or "bull", "count": reg.get("count") or 0},
         "held": sorted(set(held or [])),

@@ -38,6 +38,7 @@ from trader.features.ingest.edgar import (
 )
 from trader.features.ingest.macro import collect_macro
 from trader.features.ingest.news import collect_news
+from trader.features.ingest.news_evidence import news_evidence
 from trader.features.ingest.settings import SourcesConfig
 from trader.features.ingest.universe import load_sectors
 from trader.features.saveticker import api as saveticker
@@ -293,6 +294,8 @@ def _fundamental(ticker, market, asof, cfg, deps, technical) -> dict[str, Sectio
 
 def _news_macro(ticker, market, name, asof, cfg, secrets, deps) -> dict[str, Any]:
     now = deps.now
+    gathered: list[dict] = []
+    observer = gathered.extend if cfg.news.fulltext_from is not None and deps.conn_factory else None
     news = run_section(
         lambda: _with_store_news(
             collect_news(
@@ -304,12 +307,14 @@ def _news_macro(ticker, market, name, asof, cfg, secrets, deps) -> dict[str, Any
                 asof=asof,
                 http=deps.http,
                 now=now,
+                observe=observer,
             ),
             ticker,
             market,
             asof,
             cfg,
             deps,
+            gathered=gathered,
         ),
         enabled=cfg.news.enabled,
         now=now,
@@ -325,7 +330,7 @@ def _news_macro(ticker, market, name, asof, cfg, secrets, deps) -> dict[str, Any
     }
 
 
-def _with_store_news(news: dict, ticker: str, market: str, asof, cfg, deps) -> dict:
+def _with_store_news(news: dict, ticker: str, market: str, asof, cfg, deps, *, gathered) -> dict:
     """저장소(news_items)에서 이 종목으로 태그된 최근 뉴스를 종목 뉴스에 합친다(URL 중복 제거).
     저장소가 없거나 읽기에 실패하면 수집 결과 그대로."""
     if deps.conn_factory is None:
@@ -333,6 +338,16 @@ def _with_store_news(news: dict, ticker: str, market: str, asof, cfg, deps) -> d
     try:
         conn = deps.conn_factory()
         try:
+            if gathered:
+                from trader.features.ingest.fulltext import observe_collected
+
+                try:
+                    observe_collected(
+                        gathered, market=market, since=cfg.news.fulltext_from,
+                        asof=deps.now(), conn=conn,
+                    )
+                except Exception as exc:  # noqa: BLE001 - 전문 대기열 오류는 기존 입력과 격리한다
+                    logger.warning("종목 뉴스 전문 분석 대기열 등록 실패: %s", type(exc).__name__)
             items = news_store.recent(
                 conn,
                 market,
@@ -479,7 +494,9 @@ def _sentiment(
         ),
         "trends": skipped_section("phase8", now=now),
         "manual_inputs": _manual(ticker, market, asof, now),
-        "saveticker": _saveticker_section(ticker, asof, saveticker_cfg, now, market=market),
+        "saveticker": _saveticker_section(
+            ticker, asof, saveticker_cfg, now, market=market, ticker_name=name,
+        ),
     }
 
 
@@ -500,7 +517,8 @@ def _upcoming(asof: datetime, saveticker_cfg: Any | None) -> list[dict]:
 
 
 def _saveticker_section(
-    ticker: str, asof: datetime, saveticker_cfg: Any | None, now, *, market: str | None = None
+    ticker: str, asof: datetime, saveticker_cfg: Any | None, now, *, market: str | None = None,
+    ticker_name: str | None = None,
 ) -> Section:
     """세이브티커 로컬 폴더(사용자 수집기)의 커뮤니티·시세 상위에서 이 종목 언급 + 시장 트렌드."""
     root = _saveticker_root(saveticker_cfg)
@@ -508,7 +526,12 @@ def _saveticker_section(
         return skipped_section("no saveticker dir", now=now)
     return run_section(
         lambda: saveticker.for_ticker(
-            saveticker.snapshot(root, asof=asof, market=market), ticker, market=market
+            saveticker.snapshot(
+                root, asof=asof, market=market, ticker=ticker, ticker_name=ticker_name,
+            ),
+            ticker,
+            market=market,
+            ticker_name=ticker_name,
         ),
         now=now,
     )
@@ -657,6 +680,11 @@ def build_inputs(
         if conn is not None:
             conn.close()
     result["data_gaps"] = list(result["market_activity"].get("data_gaps") or [])
+    if cfg.news.fulltext_from is not None:
+        result["news_macro"]["news_evidence"] = news_evidence(
+            cfg.news, market=market, asof=asof, ticker=ticker, ticker_name=name,
+            gaps=result["data_gaps"],
+        )
     st_data = result["sentiment"].get("saveticker", {}).get("data") or {}
     result["data_gaps"].extend(st_data.get("data_gaps") or [])
     result["source_coverage"] = input_quality.source_coverage(

@@ -50,3 +50,30 @@ def test_operational_layout_separates_data_from_runtime(project):
 
     assert root() == project / "state" / "external" / "saveticker" / "data"
     assert runtime() == project / "state" / "external" / "saveticker" / "runtime"
+
+
+def test_reports_status_and_empty_backlog(project):
+    runner = CliRunner()
+    for action in ("status", "analyze"):
+        r = runner.invoke(app, ["saveticker", "reports", action])
+        assert r.exit_code == 0, r.output
+        result = json.loads(r.output)
+        assert result.get("total", 0) == 0
+        if action == "analyze":
+            assert result["status"] == "idle"
+
+
+def test_backfill_keeps_processing_other_pdfs_after_a_document_failure(project, monkeypatch):
+    from trader.features.saveticker import job
+
+    results = iter([
+        {"status": "failed", "reason": "no_evidence"},
+        {"status": "done"},
+        {"status": "idle"},
+    ])
+    monkeypatch.setattr(job, "process_next_report", lambda *args, **kwargs: next(results))
+    r = CliRunner().invoke(app, ["saveticker", "reports", "analyze", "--limit", "5"])
+    assert r.exit_code == 1
+    assert [json.loads(line)["status"] for line in r.stdout.splitlines()] == [
+        "failed", "done", "idle",
+    ]

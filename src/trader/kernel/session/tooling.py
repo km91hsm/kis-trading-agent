@@ -243,6 +243,8 @@ _QUALITY_KEYS = frozenset(
 
 
 _IDENTITY_FIELDS = {
+    "source_id",
+    "report_date",
     "url",
     "source",
     "requested_source",
@@ -302,6 +304,10 @@ def _compact(
             else v
         )
     if isinstance(v, list):
+        if ("report_evidence" in path or "news_evidence" in path) and path[-1] in (
+            "pages", "tickers"
+        ):
+            return v  # 한 근거의 페이지·종목 범위는 나누면 뜻이 달라진다.
         tail = any(k in _ASCENDING_SERIES for k in path[-2:])
         selected = v[-keep:] if tail else v[:keep]
         return [_compact(x, keep, chars, path, mapping_limit=mapping_limit) for x in selected]
@@ -524,6 +530,7 @@ def compact_context(inputs: dict) -> dict:
     }
     for key, value in (
         ("news", nm.get("news") or inputs.get("macro_news") or inputs.get("news")),
+        ("news_evidence", nm.get("news_evidence") or inputs.get("news_evidence")),
         ("macro", nm.get("macro") or inputs.get("macro")),
         ("events", nm.get("events")),
         ("saveticker", inputs.get("saveticker") or sentiment.get("saveticker")),

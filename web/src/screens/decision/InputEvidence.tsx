@@ -24,7 +24,7 @@ export type DecisionInputs = {
   reconstruction: { status: string }; groups: InputGroup[]; items: InputItem[];
   source_coverage?: SourceCoverage[];
 };
-const LABELS: Record<string, string> = { technical: "시세·차트", fundamental: "재무·기업", sentiment: "투자자 수급·기타 입력", news: "뉴스", macro: "거시지표", events: "공시·일정", blog_posts: "블로그", community: "커뮤니티", saveticker: "SaveTicker", market_activity: "시장 거래대금" };
+const LABELS: Record<string, string> = { technical: "시세·차트", fundamental: "재무·기업", sentiment: "투자자 수급·기타 입력", news: "뉴스", news_evidence: "기사 전문 분석", report_evidence: "PDF 전문 분석", macro: "거시지표", events: "공시·일정", blog_posts: "블로그", community: "커뮤니티", saveticker: "SaveTicker", market_activity: "시장 거래대금" };
 const label = (key: string) => LABELS[key] ?? key;
 const snapshotLabel: Record<string, string> = { missing: "저장 입력 없음", unreadable: "저장 입력 읽기 실패", too_large: "저장 입력 크기 초과", present: "세션 당시 저장 입력" };
 const groupStatus: Record<string, string> = { present: "저장됨", empty: "0건", error: "자료 없음·오류 기록", partial: "일부 자료·오류 기록", skipped: "의도적 생략" };

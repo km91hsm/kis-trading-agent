@@ -3,14 +3,15 @@
 
 from trader.features.saveticker.cli import app
 from trader.features.saveticker.health import AREA as HEALTH
-from trader.features.saveticker.job import JOB
+from trader.features.saveticker.job import JOB, REPORT_JOB
 from trader.features.saveticker.restart import RESTART_FLAG
 from trader.features.saveticker.routes import ROUTERS
-from trader.features.saveticker.settings import SECTION
+from trader.features.saveticker.settings import REPORT_SCHEDULE, SECTION
 from trader.kernel.registry.types import Feature, NavItem
 
 FEATURE = Feature(
-    id="saveticker", tier="service", sections=(SECTION,), jobs=(JOB,), cli=app, routes=ROUTERS,
+    id="saveticker", tier="service", sections=(SECTION, REPORT_SCHEDULE), jobs=(JOB, REPORT_JOB),
+    cli=app, routes=ROUTERS,
     control_namespaces=(RESTART_FLAG,), nav=(NavItem("system", "saveticker", "데이터 수집", 40),),
     health_areas=(HEALTH,),
 )  # fmt: skip

@@ -9,11 +9,13 @@ from trader.kernel.registry import check, discover
 def test_feature_discovered_and_contract_clean():
     feats = discover()
     assert "saveticker" in [f.id for f in feats] and check(feats) == []
-    assert FEATURE.tier == "service" and [j.id for j in FEATURE.jobs] == ["saveticker"]
+    assert FEATURE.tier == "service" and [j.id for j in FEATURE.jobs] == [
+        "saveticker", "saveticker_report_analysis",
+    ]
 
 
 def test_section_registered_in_sources_file():
-    assert FEATURE.sections == (SECTION,)
+    assert SECTION in FEATURE.sections
     assert (SECTION.file, SECTION.key) == ("sources", "saveticker")
 
 

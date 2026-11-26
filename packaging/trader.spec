@@ -62,7 +62,8 @@ hiddenimports = (
     + collect_submodules("sklearn")
     + collect_submodules("uvicorn")
     + collect_submodules("apscheduler")
-    + ["pypdf"]
+    # 공식 PyInstaller 훅이 pdfium 공유 라이브러리와 두 패키지의 version.json을 수집한다.
+    + ["pypdf", "pypdfium2", "pypdfium2_raw"]
     + ["pyarrow", "pyarrow.parquet", "tzdata", "youtube_transcript_api", "bs4"]
     + ["PIL.Image", "PIL.PngImagePlugin"]
     + (

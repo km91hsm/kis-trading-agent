@@ -433,7 +433,8 @@ class Store:
         except Exception:  # noqa: BLE001 — 상태 기록 실패가 거절 응답을 바꾸지 않는다
             return
 
-    def prune(self, *, today: date, keep_days: int) -> dict[str, int]:
+    def prune(self, *, today: date, keep_days: int,
+              analyzed_pdfs: set[str] | None = None) -> dict[str, int]:
         """보관 기간(`keep_days`)보다 오래된 이력을 지운다(멱등): 변경 버전·화면 캡처(스트림별
         마지막 것은 남김 — latest·status 의 원본), 날짜 폴더 JSONL, PDF 원본(추출 텍스트·manifest 는
         작아서 남김). 지운 SQLite 공간은 파일을 줄이지 않고 다음 쓰기가 재사용한다."""
@@ -442,9 +443,15 @@ class Store:
         out = {"revisions": 0, "captures": 0, "day_dirs": 0, "pdfs": 0}
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            out["revisions"] = db.execute(
-                "DELETE FROM revisions WHERE received_at < ?", (stamp,)
-            ).rowcount
+            sql = "DELETE FROM revisions WHERE received_at < ?"
+            params = [stamp]
+            if analyzed_pdfs is not None:
+                sql += """ AND (stream!='news_reports'
+                    OR json_extract(payload,'$.attachment.sha256') IS NULL
+                    OR json_extract(payload,'$.attachment.sha256') IN
+                    (SELECT value FROM json_each(?)))"""
+                params.append(json.dumps(sorted(analyzed_pdfs)))
+            out["revisions"] = db.execute(sql, params).rowcount
             db.execute(
                 "DELETE FROM legacy_news_ids WHERE NOT EXISTS "
                 "(SELECT 1 FROM revisions WHERE stream='news_all' "
@@ -480,6 +487,8 @@ class Store:
         if attachments.is_dir():
             limit = datetime.combine(cutoff, time.min, UTC).timestamp()
             for pdf in attachments.glob("*.pdf"):
+                if analyzed_pdfs is not None and pdf.stem not in analyzed_pdfs:
+                    continue
                 try:
                     if pdf.stat().st_mtime < limit:
                         pdf.unlink()

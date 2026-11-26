@@ -8,6 +8,7 @@ import logging
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import date
+from pathlib import Path
 from typing import Any
 
 from trader.features.saveticker import automation
@@ -117,8 +118,13 @@ def watch(ctx: Any, job: Any) -> dict:
         out["service"] = "확장 미등록"
     today = ctx.now().astimezone(KST).date()
     if _STATE.pruned != today and (home / "data").is_dir():
+        from trader.features.saveticker.report_store import completed_hashes
+
+        options = {"analyzed_pdfs": completed_hashes(home)} if cfg.analyze_reports else {}
+        out["pruned"] = Store(home / "data").prune(
+            today=today, keep_days=cfg.retention_days, **options
+        )
         _STATE.pruned = today
-        out["pruned"] = Store(home / "data").prune(today=today, keep_days=cfg.retention_days)
     return out
 
 
@@ -136,4 +142,41 @@ JOB = JobSpec(
     catch_up="none",
     start_soon_s=0,
     body=watch,
+)
+
+
+def process_next_report(root: Path, *, conn, settings, cancel=None) -> dict:
+    """문서 한 건을 선점한 뒤에만 모델을 호출한다."""
+    from functools import partial
+
+    from trader.features.saveticker.report_model import analyze_pdf
+    from trader.features.saveticker.report_store import process_one
+    from trader.kernel.session import codex
+
+    return process_one(root, partial(
+        analyze_pdf, cancel=cancel, checkpoint_dir=root / "data" / "report-checkpoints",
+        call_budget=partial(codex.document_call, conn, settings),
+    ))
+
+
+def analyze_report(ctx: Any, job: Any) -> dict:
+    """동일 잡은 한 번에 하나만 실행된다. 거래·시장 감시와 독립적인 문서 분석이다."""
+    cfg = load_cfg(registry=ctx.registry)
+    root = resolve_dir(cfg.dir)
+    if not cfg.analyze_reports or root is None:
+        return {"skipped": "PDF 자동 분석 꺼짐"}
+    if ctx.stop_event.is_set():
+        return {"skipped": "종료 중"}
+    with closing(ctx.conn_factory()) as conn:
+        result = process_next_report(root, conn=conn, settings=ctx.settings, cancel=ctx.stop_event)
+    if result["status"] == "failed":
+        return {**result, "error": f"PDF 분석 실패 ({result.get('reason', 'analysis_error')})"}
+    return result
+
+
+REPORT_JOB = JobSpec(
+    id="saveticker_report_analysis", kind="saveticker_report_analysis",
+    trigger="interval", per_market=False, schedule_key="saveticker_reports.interval_s",
+    interval_s=None, enabled=None, gate="none", heavy=False, misfire="default",
+    catch_up="none", start_soon_s=45, body=analyze_report,
 )

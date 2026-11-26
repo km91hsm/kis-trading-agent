@@ -19,6 +19,7 @@ from trader.features.ingest.dart import (
     basic_ratios,
 )
 from trader.features.ingest.edgar import EdgarClient, ratios_by_year_us
+from trader.features.ingest.fulltext import observe_collected
 from trader.features.ingest.input_quality import activity_context, macro_context, source_coverage
 from trader.features.ingest.inputs import (
     SCHEMA_VERSION,
@@ -30,6 +31,7 @@ from trader.features.ingest.inputs import (
 from trader.features.ingest.macro import Fred, collect_macro
 from trader.features.ingest.naver_blog import NaverBlogSource
 from trader.features.ingest.news import MACRO_QUERIES, GoogleNewsRss
+from trader.features.ingest.news_evidence import news_evidence
 from trader.features.ingest.news_store import (
     count,
     insert_items,
@@ -92,8 +94,10 @@ __all__ = [
     "load_sources",
     "load_universe",
     "manual_inputs",
+    "news_evidence",
     "normalize_title",
     "novel_items",
+    "observe_collected",
     "owned_client",
     "ratios_by_year_us",
     "recent",

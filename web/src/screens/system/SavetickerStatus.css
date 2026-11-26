@@ -17,3 +17,7 @@
 .st-onboarding { display: grid; gap: var(--space-2); padding: var(--space-3); background: var(--warn-bg); border-bottom: 1px solid var(--line); }
 .st-onboarding-head { display: grid; gap: var(--space-1, 0.25rem); }
 .st-onboarding-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+
+.report-findings { padding-inline-start: var(--space-5); }
+.report-findings li { margin-block: var(--space-2); line-height: 1.6; overflow-wrap: anywhere; }
+.report-findings a { margin-inline-end: var(--space-2); white-space: nowrap; }

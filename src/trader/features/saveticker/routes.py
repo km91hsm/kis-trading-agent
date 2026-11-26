@@ -14,10 +14,13 @@
 from __future__ import annotations
 
 import logging
+import re
 from contextlib import closing
 from datetime import UTC
+from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict
 
 from trader.features.saveticker import automation
@@ -99,6 +102,54 @@ def saveticker_status(request: Request) -> dict:
         "install": _install_view(request),
         "onboarding": {"dismissed": dismissed},
     }
+
+
+def _original(root: Path, digest: str) -> Path | None:
+    if not re.fullmatch(r"[0-9a-f]{64}", digest):
+        return None
+    data = root.resolve() / "data"
+    folder = data / "attachments"
+    pdf = folder / f"{digest}.pdf"
+    if data.is_symlink() or folder.is_symlink() or pdf.is_symlink() or not pdf.is_file():
+        return None
+    return pdf
+
+
+@system_saveticker_router.get("/saveticker/reports")
+def report_library(request: Request, sha256: str | None = None) -> dict:
+    """분석 상태, 문서 날짜 목록과 선택한 PDF의 페이지별 근거를 조회한다."""
+    from trader.features.saveticker.report_store import report_status, research_reports
+    from trader.features.saveticker.settings import load_cfg
+
+    root = home()
+    rows = research_reports(root, asof=request.app.state.deps.now())
+    selected = next((row for row in rows if row["sha256"] == sha256), None) if sha256 else (
+        rows[0] if rows else None
+    )
+    return {
+        "enabled": load_cfg().analyze_reports,
+        "counts": report_status(root),
+        "local_pdf": is_direct_local(request),
+        "original_available": bool(selected and _original(root, selected["sha256"])),
+        "documents": [
+            {k: row[k] for k in ("report_date", "sha256", "page_count")} for row in rows
+        ],
+        "selected": selected,
+    }
+
+
+@system_saveticker_router.get("/saveticker/reports/{sha256}/pdf", dependencies=[
+    Depends(require_direct_local),
+])
+def report_original(sha256: str) -> FileResponse:
+    """수집기에 보관된 PDF 원본을 브라우저의 지정 페이지에서 연다."""
+    pdf = _original(home(), sha256)
+    if pdf is None:
+        raise HTTPException(404, "보관한 PDF 원본을 찾을 수 없습니다")
+    return FileResponse(pdf, media_type="application/pdf", headers={
+        "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
+        "Cross-Origin-Resource-Policy": "same-origin",
+    })
 
 
 @system_saveticker_router.post("/saveticker/restart", dependencies=WRITE)

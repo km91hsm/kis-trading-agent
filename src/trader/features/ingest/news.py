@@ -17,6 +17,7 @@ import httpx
 from trader.features.ingest.base import owned_client
 from trader.features.ingest.base import strip_tags as _strip
 from trader.features.ingest.base import utc_now as _utc_now
+from trader.features.ingest.publisher_links import publisher_metadata
 from trader.features.ingest.settings import NewsCfg
 from trader.kernel.config import Market
 from trader.kernel.config.secrets import Secrets
@@ -65,11 +66,19 @@ class GoogleNewsRss:
         items: list[dict] = []
         for item in root.iter("item"):
             source = item.find("source")
+            publisher = _strip(source.text if source is not None else "")
+            title = _strip(item.findtext("title"))
+            description = item.findtext("description") or ""
             items.append(
                 {
-                    "title": _strip(item.findtext("title")),
-                    "summary": _strip(item.findtext("description"))[:300],
-                    "source": _strip(source.text if source is not None else ""),
+                    "title": title,
+                    "summary": _strip(description)[:300],
+                    "origin": "google_rss",
+                    "source": publisher,
+                    **publisher_metadata(
+                        source.get("url") if source is not None else None,
+                        title, publisher, description,
+                    ),
                     "published_at": _parse_date(item.findtext("pubDate")),
                     "url": (item.findtext("link") or "").strip(),
                     "received_at": received,
@@ -113,7 +122,9 @@ class NaverNews:
                 {
                     "title": _strip(it.get("title")),
                     "summary": _strip(it.get("description"))[:300],
+                    "origin": "naver",
                     "source": "naver",
+                    "alternate_url": (it.get("link") or "").strip(),
                     "published_at": _parse_date(it.get("pubDate")),
                     "url": (it.get("originallink") or it.get("link") or "").strip(),
                     "received_at": received,
@@ -148,6 +159,7 @@ def collect_news(
     asof: datetime,
     http: httpx.Client | None = None,
     now: Callable[[], datetime] = _utc_now,
+    observe: Callable[[list[dict]], None] | None = None,
 ) -> dict:
     """{"stock": [...], "macro": [...], "sources": {소스: "ok"|오류}}. 소스 실패는 기록하고 계속."""
     with owned_client(http, timeout=10) as http:
@@ -179,6 +191,9 @@ def collect_news(
                 except Exception as e:  # noqa: BLE001
                     logger.warning("네이버 뉴스 수집 실패: %s", type(e).__name__)
                     sources["naver"] = f"{type(e).__name__}: {e}"
+        # 검색 원천마다 받은 기사는 세션용 종목·거시 개수 제한을 적용하기 전에 관측한다.
+        if observe is not None:
+            observe(_dedupe_and_filter([*stock, *macro], asof))
         return {
             "stock": _dedupe_and_filter(stock, asof)[: cfg.max_items],
             "macro": _dedupe_and_filter(macro, asof)[: cfg.macro_items],

@@ -19,7 +19,7 @@
 | `uv run trader install [--uninstall --watchdog --dry-run]` | 로그온 시 데몬 + 웹 UI + 트레이(`app --tray --no-browser`, 브라우저는 열지 않음; `--watchdog` 이면 5분 감시) 자동 시작 등록·해제 (사용자 전용) |
 | `uv run trader migrate-home --from <옛 폴더> [--saveticker-from <수집 폴더> --dry-run]` | 옛 휴대용 폴더(또는 소스 폴더)의 `config/ secrets/ state/ docs/` 를 현재 데이터 루트(번들은 OS 사용자 데이터 폴더)로 복사(원본 유지·SQLite backup·잠금 파일 제외). 대상 원장이 있거나 데몬 실행 중이면 거부. JSON 1줄 |
 | `uv run trader accounts show\|mode\|pause\|resume\|ping\|order-test --account …\|add\|remove\|secrets import` | 계좌 목록·모드·일시정지·점검·모의 주문 연결 점검(1주 접수→즉시 취소)·추가삭제·키 가져오기 (모드 변경·`ping`·`order-test` 는 사용자 전용, `order-test` 는 paused 무관·dry-run 거부) |
-| `uv run trader ingest collect --ticker … [--market KR\|US --exchange … --asof … --force]` | 종목 수집 1회(공시·뉴스·거시 등, 절별 오류 격리) |
+| `uv run trader ingest collect --ticker … [--market KR\|US --exchange … --asof … --force]` · `trader ingest news-fulltext status\|collect\|analyze` | 종목 수집·신규 뉴스 전문 분석 |
 | `uv run trader spot analyze --ticker … [--market KR\|US --exchange … --asof … --dry-run --skip-collect]` | 종목 1개 분석 세션 → `30_decision` (`FAKE_CLAUDE=1` 없이 금지 — 금지사항) |
 | `uv run trader spot approvals list\|approve\|reject` | 승인 대기 조회·승인·거부 (`approve` 는 사용자 전용) |
 | `uv run trader spot exec-key list\|release` | 실행 키(멱등 선점) 조회·수동 해제 (`release` 는 KIS 주문 유무 확인 뒤 사용자가) |
@@ -36,7 +36,7 @@
 | `uv run trader ml features snapshot\|backfill\|derive` | 피처 스토어 오늘 스냅샷·과거 백필·파생 열 재계산 |
 | `uv run trader jobs list [--limit]\|run <kind> [--param k=v … --priority n]\|kinds` | 잡 큐 조회·요청 등록(데몬 실행 중이어야 `run` 가능)·요청 가능한 kind 목록 |
 | `uv run trader tool …` | 세션 전용 — LLM 이 쓰는 도구 명령(JSON 1줄). 사람이 직접 돌리지 않는다 |
-| `uv run trader saveticker status\|import-capture <파일>\|query\|export\|extension {install\|uninstall\|status}\|login {set\|status\|clear}` | 세이브티커 조회·Chrome 확장 설치(고정 `<데이터 루트>/saveticker-extension/` 복사 + 설치된 `trader` 를 Native host 로 등록, 재실행 가능)·해제·상태(수집은 Chrome 확장만)·계속 복구용 이메일 로그인 정보(`secrets/.env`, 값 출력 안 함) |
+| `uv run trader saveticker status\|import-capture <파일>\|query\|export\|extension {install\|uninstall\|status}\|login {set\|status\|clear}\|reports {status\|analyze}` | 세이브티커 조회·Chrome 확장 설치/해제·로그인 설정·PDF 전문 분석(구독 호출) |
 | `uv run trader notify-test` | 텔레그램 시험 메시지 1건 |
 | `uv run trader evaluation reflect\|readiness\|backtest\|paper-review\|calibration build\|rl {train\|models\|report\|promote\|demote}` | 복기·준비도·백테스트·페이퍼 리뷰·보정·RL 사이저 (`reflect` 는 `FAKE_CLAUDE=1` 없이 금지, `rl promote\|demote` 는 사용자 전용) |
 | `uv run trader telegram poll\|loop [--interval]` | 텔레그램 명령 수신 1회 / 반복 (내장 `/run <kind>` 큐 요청·`/daily` 일일 리포트·`/watch add\|remove\|list` 관심종목 포함) |
