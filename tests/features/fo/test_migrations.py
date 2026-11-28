@@ -31,8 +31,8 @@ def test_tables_and_indexes(conn):
     assert "request_id" in cols
 
 
-def test_current_version_is_22(conn):
-    assert db.current_version(conn) == 22
+def test_current_version_is_23(conn):
+    assert db.current_version(conn) == 23
 
 
 def _leg(conn, **kw):

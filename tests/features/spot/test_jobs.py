@@ -18,7 +18,9 @@ from trader.features.spot import jobs as spot_jobs
 from trader.features.spot import monitor as monitor_mod
 from trader.features.spot.feature import FEATURE
 from trader.features.spot.jobs import APPROVALS_EXPIRE, QUEUE_KINDS, RebalanceParams
+from trader.kernel.broker.errors import KisApiError
 from trader.kernel.broker.fake import FakeMarket
+from trader.kernel.broker.models import Fill
 from trader.kernel.config import Secrets
 from trader.kernel.execution import ledger as xledger
 from trader.kernel.ledger import db
@@ -97,6 +99,46 @@ def test_fills_failure_is_top_level_error(project, conn, settings):
     brokers["paper-main"].fail = {"get_fills"}
     out = spot_jobs.fills_body(_fills_deps(settings, accounts, brokers), None)
     assert "체결 조회 실패" in out["error"] and "paper-main KR" in out["error"]
+
+
+def test_failed_us_day_replays_external_fill_after_date_changes(project, conn, settings):
+    accounts = [make_account("example", "paper", "off", ["US"])]
+    brokers = fake_brokers(accounts)
+    deps = _fills_deps(settings, accounts, brokers)
+    day = date(2026, 11, 27)
+    deps.now = lambda: datetime(2026, 11, 27, 23, tzinfo=UTC)
+    broker = brokers["example"]
+    attempted = []
+
+    def read(market, d):
+        attempted.append(d)
+        if len(attempted) == 1:
+            raise KisApiError("90020000", "합성 서비스 지연", "VTTS3035R")
+        if d == day:
+            return [
+                Fill(
+                    order_no="EXTERNAL",
+                    ticker="SYN",
+                    market=market,
+                    side="BUY",
+                    qty=2,
+                    price=10,
+                    filled_at=datetime(2026, 11, 27, 16, tzinfo=UTC),
+                )
+            ]
+        return []
+
+    broker.get_fills = read
+    first = spot_jobs.fills_body(deps, None)
+    assert "90020000" in first["error"] and "2026-11-27" in first["error"]
+    deps.now = lambda: datetime(2026, 11, 28, 12, tzinfo=UTC)
+    recovered = spot_jobs.fills_body(deps, None)
+    assert "error" not in recovered
+    assert attempted == [day, date(2026, 11, 28), day]
+    assert recovered["example:lookback"][0]["inserted"] == 1
+    spot_jobs.fills_body(deps, None)
+    assert attempted.count(day) == 2
+    assert [tuple(r) for r in conn.execute("SELECT ticker, qty FROM fills")] == [("SYN", 2)]
 
 
 def test_fills_queue_body_still_syncs(project, conn, settings):

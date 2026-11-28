@@ -71,7 +71,7 @@ CLI(`uv run trader spot --help` 로 확인):
 - 응답 없는 주문(`unknown`, 주문번호 없음)은 체결 동기화 앞의 `fills.resolve_unknown` 이 KIS 당일 주문 목록(`broker.get_orders`, 미체결 포함)으로 확정한다. 낯선 주문 1건과 수량이 맞으면 주문번호를 붙여 `accepted`. 목록에 없을 때 `failed`(미접수 확정 알림)로 닫는 것은 **손절 매도(`origin=stop`)뿐**이고, `UNKNOWN_GRACE`(2분) 뒤 두 번 연속 없어야 한다(첫 부재는 `message` 에 "미접수 의심" 만) — unknown 손절이 마감까지 다음 손절을 막지 않게 하되, 매수·판단 매도는 중복 주문을 KIS 가 막아 주지 않으므로 마감 만료까지 그대로 둔다. 후보가 여럿이거나 조회가 실패·잘리면 그대로 둔다.
 - 손절 주문이 연속 `SL_REJECT_LIMIT`(3)번 거부되면 `SL_REJECT_COOLDOWN_MIN`(10분) 쉬고 그때 한 번만 알린다(control `sl_rejects:<계좌>:<시장>:<종목>:<현지 날짜>`). 통신·게이트웨이 실패(`NETWORK`·`HTTP*`·`EGW*`)는 세지 않는다.
 - 최신 결정이 보유 시작일 이전 날짜면 그 손절가는 쓰지 않는다(기본 `stop_loss_pct` 만). 새 매수 체결이 아직 원장에 없어 보유 시작일을 모르면 지난 보유분이 닫힌 날(`last_flat_day`)과 비교한다. 단타가 든 수량(`ports["scalp"].open_legs`, 계좌·종목별)은 그 계좌 보유가 단타 수량 이하일 때만 점검에서 뺀다.
-- 시세·보유 조회 실패로 점검하지 못한 종목은 결과 `unchecked` 에 싣고, 연속 `BLIND_TICKS`(5)틱이면 알림 1회 + 운영 점검 `spot.monitor_blind.<시장>`(control `monitor_blind:<시장>`).
+- 시세·보유 조회 실패로 점검하지 못한 종목은 결과 `unchecked` 에 싣고, 연속 `BLIND_TICKS`(5)틱이면 알림 1회 + 운영 점검 `spot.monitor_blind.<시장>`(control `monitor_blind:<시장>`). 경고에 마지막 점검 시각(KST)과 KIS 오류 코드를 표시하며, 다음 장중 점검이 성공하면 해제한다.
 - 승인 집행은 데몬의 dry-run 을 따른다(`ExecContext.dry_run` — 요청은 pending 유지).
 
 ## 테스트
@@ -108,6 +108,7 @@ CLI·명령
 - 텔레그램 핸들러는 `CommandContext.ports["accounts"]` 로 계좌·브로커·정책을 받는다(포트가 없으면 안내만, 주문 없음).
 - `approvals_expire` 잡은 `boot` 를 부르지 않고 `ctx.conn_factory()`·`ctx.now`·`ctx.notifier` 로 계좌·브로커 없는 최소 `ExecContext` 를 만든다(만료는 conn+now 만 쓴다).
 - `approval_line` 은 spot `messages.py` 가 소유한다(커널 `notify.messages` 의 ENV·SIDE·`money`·`kst_hhmm` 재사용).
+- 모의 미국 잔고는 NASD·NYSE·AMEX를 각각 조회하고, 모의 해외 체결은 거래소를 비워 전체 조회한 뒤 미국 주식만 반영한다. 두 조회가 모의 서비스 지연 코드 `90020000`을 받으면 0.5초 뒤 한 번 더 읽는다. 모의 미국 체결 조회가 실패하면 현지 날짜를 `spot_fill_retries`에 보관한다. 다음 동기화는 오늘 체결을 먼저 확인하고, 지난 실패일과 미정리 주문일을 최대 10일 다시 읽는다. 지난 날짜의 재시도 간격은 15분이며, 결과 반영 뒤 해당 날짜를 지운다. [KIS 잔고 조회 명세](https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/overseas_stock/inquire_balance/inquire_balance.py) · [KIS 주문체결 조회 명세](https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/overseas_stock/inquire_ccnl/inquire_ccnl.py)
 - 체결 동기화(`fills.py`, `trader spot fills sync`, `fills_sync` 잡·큐 kind): 파생(`fo`) 계좌 분기는 M10 까지 없다(현물 계좌만). 큐 `fills_sync` 본문 `fills_then_balance` 는 체결 동기화 뒤 장 밖이어도 잔고를 바로 다시 읽는다(잔고 실패는 체결 결과를 가리지 않음).
 - balance(`balance.py`, `balance_refresh` 잡, `trader spot balance refresh`)·reconcile(`reconcile.py`, `{market}_reconcile` 잡·큐 kind `reconcile`, `trader spot reconcile`): 옛 동작에서 섹터 자동분류(`_classify`)·메모리 브레이커 인자·fo 분기를 뺐다. 킬스위치 관측·미체결 BUY 회수(`cancel_buys`, 데몬만·dry-run 아님·장중)·헤지/cash_park 제외(`excluded_tickers`)는 M6 에서 `ports["regime"]` 로 다시 연결했다(CLI `balance refresh` 는 관측만). 관측이 킬스위치를 새로 켜면 `notifier` 로 포트의 `killswitch_message` 를 1회 알린다(Ruling P11, 데몬·CLI·실행 경로 공통). `snapshot_age` 는 보유 0건 계좌도 신선도가 보이도록 `account_nav` 를 본다. 대사 알림은 (계좌·시장·날짜) 플래그가 이미 있으면 다시 보내지 않는다(하루 1회). 대사 불일치 알림은 종목 표시명이 아니라 티커를 보여준다(옛 `names.display` — 종목명 해석은 M7 `ticker_names` 캐시 이식 때 복원). `reconcile.us` 는 뉴욕 시각(`tz: America/New_York`).
 

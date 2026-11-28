@@ -130,3 +130,34 @@ def test_monitor_blind_flag_becomes_warning_after_threshold(conn, project):
     by = {i.key: i for i in health.check(ctx(conn, project, acct("paper-main")))}
     assert by["spot.monitor_blind.KR"].level == "warning"
     assert "005930" in by["spot.monitor_blind.KR"].text
+
+
+def test_last_monitor_failure_remains_visible_outside_regular_hours(conn, project):
+    set_flag(
+        conn,
+        "monitor_blind:US",
+        {
+            "count": 210,
+            "since": "2026-11-27T14:30:00+00:00",
+            "last_at": "2026-11-27T17:59:00+00:00",
+            "what": ["example 보유 조회 실패 (90020000)"],
+        },
+    )
+    after_close = datetime(2026, 11, 28, 12, tzinfo=UTC)
+    by = {
+        i.key: i for i in health.check(ctx(conn, project, acct("example", ["US"]), now=after_close))
+    }
+    item = by["spot.monitor_blind.US"]
+    assert item.level == "warning" and "210회" in item.text and "90020000" in item.text
+    assert "11-28 02:59 KST" in item.text and "다음 정규장" in item.text
+
+
+def test_pending_fill_dates_remain_visible_until_replay(conn, project):
+    conn.execute(
+        "INSERT INTO spot_fill_retries VALUES(?, ?, ?, ?)",
+        ("example", "US", "2026-11-27", "2026-11-27T22:10:00+00:00"),
+    )
+    now = datetime(2026, 11, 28, 12, tzinfo=UTC)
+    items = health.check(ctx(conn, project, acct("example", ["US"]), now=now))
+    item = next(i for i in items if i.key == "spot.fill_retry.example.US")
+    assert item.count == 1 and "2026-11-27" in item.text and "체결" in item.text

@@ -137,3 +137,123 @@ def test_google_publisher_link_survives_plain_ledger_reobservation(tmp_path):
     (row,) = store.waiting_news(tmp_path, since=NOW, asof=NOW)
     assert row["publisher_url"] == "https://publisher.example/"
     assert row["publisher"] == "뉴스"
+
+
+@pytest.mark.parametrize("outcome", ["unchanged", "stale", "acquired"])
+def test_refetch_uses_resolved_publisher_once_for_all_markets(conn, monkeypatch, outcome):
+    from trader.features.ingest import fulltext
+    from trader.features.ingest.fulltext_web import PublicBody
+
+    url = "https://press.example/story"
+    candidate = {
+        "id": "id",
+        "title": "합성 기사",
+        "source": "google_rss",
+        "url": url,
+        "markets": ["KR", "US"],
+        "rejected_sha256": "prior-edition",
+        "alternate_url": "https://news.google.com/rss/articles/original",
+    }
+    monkeypatch.setattr(fulltext.store, "waiting_news", lambda *a, **kw: [candidate])
+    calls = []
+    monkeypatch.setattr(
+        fulltext.fulltext_web,
+        "fetch_body",
+        lambda u, **kw: calls.append(u) or PublicBody("바른 기사 본문", u),
+    )
+    seen = []
+
+    def observe(root, *, since, items):
+        seen.extend(items)
+        return {
+            "revisions": int(outcome == "acquired"),
+            "unchanged": int(outcome == "unchanged"),
+            "stale": int(outcome == "stale"),
+        }
+
+    monkeypatch.setattr(fulltext.store, "observe_news", observe)
+    assert fulltext.fetch_waiting(conn, since=NOW, now=NOW) == {outcome: 1}
+    assert calls == [url] and len(seen) == 1
+    assert seen[0]["markets"] == ["KR", "US"] and seen[0]["rejected_sha256"] == "prior-edition"
+
+
+def test_refetch_rejects_only_the_still_current_edition(conn, monkeypatch):
+    from trader.features.ingest import fulltext
+    from trader.features.ingest.fulltext_web import BodyUnavailable
+
+    candidate = {
+        "id": "id",
+        "source": "naver",
+        "url": "https://press.example/story",
+        "alternate_url": "https://portal.example/story",
+        "rejected_sha256": "prior-edition",
+    }
+    monkeypatch.setattr(fulltext.store, "waiting_news", lambda *a, **kw: [candidate])
+    calls = []
+
+    def fetch(url, **kw):
+        calls.append(url)
+        raise BodyUnavailable("access_denied")
+
+    monkeypatch.setattr(fulltext.fulltext_web, "fetch_body", fetch)
+    seen = []
+    monkeypatch.setattr(fulltext.store, "defer_body", lambda root, **kw: seen.append(kw))
+    assert fulltext.fetch_waiting(conn, since=NOW, now=NOW) == {"access_denied": 1}
+    assert calls == [candidate["url"]]
+    assert seen[0]["rejected_sha256"] == "prior-edition" and seen[0]["retry_at"] is None
+
+
+def test_public_article_showing_only_its_title_is_checked_again(conn, monkeypatch):
+    from datetime import timedelta
+
+    from trader.features.ingest import fulltext
+    from trader.features.ingest.fulltext_web import BodyUnavailable
+
+    item = {"id": "story", "source": "naver", "url": "https://press.example/story"}
+    monkeypatch.setattr(fulltext.store, "waiting_news", lambda *args, **kw: [item])
+
+    def only_title(*args, **kwargs):
+        raise BodyUnavailable("headline_only")
+
+    monkeypatch.setattr(fulltext.fulltext_web, "fetch_body", only_title)
+    seen = []
+    monkeypatch.setattr(fulltext.store, "defer_body", lambda root, **kw: seen.append(kw))
+    assert fulltext.fetch_waiting(conn, since=NOW, now=NOW) == {"headline_only": 1}
+    assert seen[0]["retry_at"] == NOW + timedelta(hours=12)
+
+
+def test_oversized_saveticker_revision_waits_for_a_complete_replacement(
+    conn, tmp_path, monkeypatch
+):
+    from trader.features.ingest import fulltext
+    from trader.features.ingest import news_analysis_store as store
+
+    root = tmp_path / "articles"
+    monkeypatch.setattr(fulltext, "analysis_root", lambda: root)
+    monkeypatch.setattr(fulltext, "tickers_by_market", lambda item: {"KR": []})
+    rows = []
+    monkeypatch.setattr(fulltext, "article_revisions", lambda *args, **kw: rows)
+    for seq, status, content in [
+        (1, "ok", "최초 본문"),
+        (2, "body_too_large", ""),
+        (3, "ok", "새로 확인한 마지막 문장"),
+    ]:
+        stamp = NOW + timedelta(seconds=seq)
+        rows[:] = [
+            dict(
+                seq=seq,
+                id="s1",
+                title="합성 기사",
+                body=content,
+                detail_status=status,
+                first_received_at=NOW,
+                received_at=stamp,
+            )
+        ]
+        fulltext.sync_news(conn, since=NOW, now=stamp, capture_root=tmp_path)
+        counts = store.news_analysis_status(root, since=NOW)
+        if seq == 2:
+            assert counts["body_reasons"] == {"body_too_large": 1}
+            assert counts["body_no_retry"] == 1 and counts["pending"] == 0
+        else:
+            assert counts["pending"] == 1 and counts["waiting_body"] == 0

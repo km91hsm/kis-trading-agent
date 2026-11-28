@@ -1,6 +1,56 @@
-"""spot 원장 마이그레이션 (전역 버전 6·9·19)."""
+"""spot 원장 마이그레이션 (전역 버전 6·9·19·23)."""
+
+import json
+import sqlite3
+from datetime import date
 
 from trader.kernel.ledger.migrations import Migration
+
+
+def _recover_failed_fill_days(conn: sqlite3.Connection) -> None:
+    """기존 체결 잡이 남긴 시장별 현지 날짜 중, 이후 성공 결과가 없는 날짜를 복구한다."""
+    pending: dict[tuple[str, str, str], str] = {}
+    for run in conn.execute(
+        "SELECT result_json, COALESCE(finished_at, started_at) AS at FROM runs "
+        "WHERE kind='fills_sync' AND status IN ('ok','error') AND result_json IS NOT NULL "
+        "AND json_valid(result_json) ORDER BY at, id"
+    ):
+        result = json.loads(run["result_json"])
+        if not isinstance(result, dict):
+            continue
+        for name, value in result.items():
+            lookback = name.endswith(":lookback") and isinstance(value, list)
+            account = name.removesuffix(":lookback") if lookback else name
+            current = result.get(account)
+            dates = current.get("date") if isinstance(current, dict) else None
+            only_us = isinstance(dates, dict) and dates.keys() == {"US"}
+            for report in value if lookback else [value]:
+                if not isinstance(report, dict) or report.get("account_id") != account:
+                    continue
+                failed = report.get("failed_markets")
+                if not isinstance(failed, list):
+                    continue
+                day = report.get("date")
+                if isinstance(day, dict):
+                    day = day.get("US")
+                elif not lookback or not (failed == ["US"] or (not failed and only_us)):
+                    # 이전 lookback은 날짜만 남겼다. 두 시장 계좌의 성공은 어느 시장인지 모른다.
+                    continue
+                if not isinstance(day, str):
+                    continue
+                try:
+                    key = (account, "US", date.fromisoformat(day).isoformat())
+                except ValueError:
+                    continue
+                if "US" in failed:
+                    pending[key] = run["at"]
+                else:
+                    pending.pop(key, None)
+    conn.executemany(
+        "INSERT INTO spot_fill_retries(account_id, market, day, last_attempt_at) VALUES(?,?,?,?)",
+        [(*key, at) for key, at in pending.items()],
+    )
+
 
 MIGRATIONS = (
     Migration(
@@ -129,6 +179,21 @@ MIGRATIONS = (
             "DROP TABLE debate_turns",
             "ALTER TABLE debate_turns_v19 RENAME TO debate_turns",
         ),
+        owner="spot",
+    ),
+    Migration(
+        23,
+        "spot-fill-retries",
+        (
+            """CREATE TABLE spot_fill_retries (
+                account_id TEXT NOT NULL,
+                market TEXT NOT NULL,
+                day TEXT NOT NULL,
+                last_attempt_at TEXT NOT NULL,
+                PRIMARY KEY (account_id, market, day)
+            )""",
+        ),
+        fn=_recover_failed_fill_days,
         owner="spot",
     ),
 )

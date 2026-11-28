@@ -316,3 +316,61 @@ test('ordinary detail errors allow gap pages and retain a detail diagnostic', as
   assert.equal(r.state.lane_error_stage_news,'detail');
  }
 });
+
+test('news detail preserves every allowed text node inside the original response limit', async () => {
+ const url = 'https://www.saveticker.com/api/news/detail?id=long';
+ const long = 'x'.repeat(200001) + '마지막 사실';
+ const nodes = Array.from({length:520}, (_,i) => ({text:String(i)}));
+ let nested = {text:long, private_value:'비공개'};
+ for (let i=0; i<12; i++) nested = {children:[nested]};
+ nodes.push(nested);
+ const r = jsonResponse({id:'long',title:'합성',translations:{translated:{ko_KR:{content:nodes}}}});
+ Object.defineProperty(r,'url',{value:url});
+ const out = await (await content(r)).send({job:{job_id:'b'.repeat(32),expires_at:new Date(Date.now()+60000).toISOString(),request:{...descriptor,kind:'news_detail',url}}});
+ const encoded = JSON.stringify(out.data.translations.translated.ko_KR.content);
+ assert.ok(encoded.includes(long));
+ assert.ok(encoded.includes('"519"'));
+ assert.ok(!encoded.includes('비공개'));
+});
+
+test('oversized optional detail is attributed to the article and its sibling is still collected', async () => {
+ const url = 'https://www.saveticker.com/api/news/detail?id=long';
+ const sibling = {...descriptor,kind:'news_detail',url:url+'2'};
+ const prepared = [{request:{...sibling,url}}, {request:sibling}];
+ let details;
+ const r = runner(undefined,{deps:{
+  request:async(type,body)=>{
+   if(type==='api_begin')return {job_id:'b'.repeat(32),request:descriptor};
+   if(type==='api_prepare')return {requests:prepared};
+   if(type==='api_snapshot')details=body.details;
+   return {count:2};
+  },
+  chrome:{tabs:{
+   query:async()=>[{id:1,url:'https://www.saveticker.com/news#trader-saveticker-api='+TOKEN}],
+   sendMessage:async(_id,m)=>m.job.request.url===url?{error:'api_response_too_large'}:{status:200,url:m.job.request.url}
+  }}
+ }});
+ await r.run();
+ assert.deepEqual(details,[{url,error:'api_response_too_large'},{status:200,url:sibling.url}]);
+});
+
+test('an oversized aggregate retains received sibling and marks only the deferred article', async () => {
+ const url='https://www.saveticker.com/api/news/detail?id=';
+ const prepared=['one','two'].map(id=>({request:{...descriptor,kind:'news_detail',url:url+id}}));
+ let details;
+ const r=runner(undefined,{deps:{
+  request:async(type,body)=>{
+   if(type==='api_begin')return {job_id:'b'.repeat(32),request:descriptor};
+   if(type==='api_prepare')return {requests:prepared};
+   if(type==='api_snapshot'){
+    if(body.details.filter(d=>d.status===200).length===2)throw Error('snapshot_too_large');
+    details=body.details;
+   }
+   return {count:2};
+  },
+  chrome:{tabs:{query:async()=>[{id:1,url:'https://www.saveticker.com/news#trader-saveticker-api='+TOKEN}],
+   sendMessage:async(_id,m)=>({status:200,url:m.job.request.url})}}
+ }});
+ await r.run();
+ assert.deepEqual(details,[{status:200,url:url+'one'},{url:url+'two',error:'api_response_too_large'}]);
+});

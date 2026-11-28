@@ -12,6 +12,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from trader.features.ingest.fulltext_web import body_issue
 from trader.kernel.ledger import connect, now_iso
 from trader.kernel.platform.filelock import locked, release_hold, try_hold
 from trader.kernel.session.input_receipts import safe_url
@@ -23,13 +24,23 @@ _BODY_REASONS = frozenset(
     headline_only missing_url unsupported_url unsafe_url access_denied http_error network_error
     robots_denied paywall body_unavailable body_too_large unsupported_type parse_error
     redirect_error aggregator_link timeout rate_limited not_found partial_body
+    unreadable_body no_evidence
 """.split()
 )
+_BODY_FAILURES = {
+    "partial_body",
+    "headline_only",
+    "body_unavailable",
+    "unreadable_body",
+    "no_evidence",
+    "access_denied",
+}
+_ISOLATE = {"model_timeout", "incomplete_evidence", "model_output_invalid"}
 _MODEL_ERRORS = frozenset(
     """
     model_auth model_permission model_quota model_rate_limit model_schema model_selection
     model_options model_connection model_timeout model_missing model_budget model_unavailable
-    model_output_invalid incomplete_evidence cancelled no_evidence
+    model_output_invalid incomplete_evidence cancelled
 """.split()
 )
 _SCHEMA = """
@@ -88,6 +99,28 @@ def _hash(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
+def _upgrade_body_failures(db):
+    """이전 버전에서 분석을 반복하던 불량 본문을 새 수신/원문 조회 대기로 전환한다."""
+    if db.execute("PRAGMA user_version").fetchone()[0] != 0:
+        return
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        rows = db.execute(
+            "SELECT sha256,title,body FROM documents WHERE status='failed' AND reason IN "
+            "('incomplete_evidence','model_output_invalid','model_timeout')"
+        )
+        rejected = [
+            (reason, digest) for digest, title, body in rows if (reason := body_issue(title, body))
+        ]
+        db.executemany(
+            "UPDATE documents SET status='waiting_body',reason=?,retry_at=NULL,global_failure=0 "
+            "WHERE sha256=?",
+            rejected,
+        )
+        db.execute("UPDATE documents SET global_failure=0 WHERE reason='model_timeout'")
+        db.execute("PRAGMA user_version=1")
+
+
 @contextmanager
 def _db(root: Path, *, write: bool):
     path = root / "news-analysis.sqlite3"
@@ -97,6 +130,7 @@ def _db(root: Path, *, write: bool):
             db = connect(path)
             try:
                 db.executescript(_SCHEMA)
+                _upgrade_body_failures(db)
             except BaseException:
                 db.close()
                 raise
@@ -127,7 +161,7 @@ def _meta(row: dict) -> dict:
 def observe_news(root: Path, *, since: datetime, items: Iterable[dict]) -> dict:
     """최초 관측이 동의 시각 이전이면 식별자와 시각만 남기고 분석에서 제외한다."""
     gate = _stamp(since)
-    observed = revisions = 0
+    observed = revisions = unchanged = stale = 0
     with _db(root, write=True) as db, db:
         db.execute("BEGIN IMMEDIATE")
         for row in items:
@@ -136,6 +170,16 @@ def observe_news(root: Path, *, since: datetime, items: Iterable[dict]) -> dict:
                 continue
             key = _hash(origin_id)
             stamp = _stamp(row["received_at"])
+            rejected = row.get("rejected_sha256")
+            if rejected:
+                current = db.execute(
+                    "SELECT sha256 FROM editions WHERE id=? "
+                    "ORDER BY received_at DESC,seq DESC LIMIT 1",
+                    (key,),
+                ).fetchone()
+                if not current or current[0] != rejected:
+                    stale += 1
+                    continue
             first = min(stamp, _stamp(row.get("first_received_at") or stamp))
             prior = db.execute(
                 "SELECT first_at,metadata FROM articles WHERE id=?", (key,)
@@ -192,7 +236,11 @@ def observe_news(root: Path, *, since: datetime, items: Iterable[dict]) -> dict:
                 ],
             )
             body = row.get("body")
-            if not isinstance(body, str) or not body.strip():
+            oversized = row.get("body_reason") == "body_too_large"
+            if oversized:
+                # 크기 초과 판본이 도착하면 직전 본문의 분석을 최신 결과로 노출하지 않는다.
+                body = ""
+            elif not isinstance(body, str) or not body.strip():
                 reason = row.get("body_reason") or row.get("reason")
                 if not reason and not any((meta["url"], meta["alternate_url"])):
                     reason = "missing_url"
@@ -203,16 +251,31 @@ def observe_news(root: Path, *, since: datetime, items: Iterable[dict]) -> dict:
                     )
                 continue
             digest = _hash(_json([key, meta["title"], body]))
+            if rejected == digest:
+                db.execute(
+                    "UPDATE articles SET checked_at=?,body_retry_at=? WHERE id=?",
+                    (stamp, _stamp(datetime.fromisoformat(stamp) + timedelta(hours=12)), key),
+                )
+                unchanged += 1
+                continue
+            issue = "body_too_large" if oversized else body_issue(meta["title"], body)
             db.execute(
-                "INSERT OR IGNORE INTO documents(sha256,title,body) VALUES(?,?,?)",
-                (digest, meta["title"], body),
+                "INSERT OR IGNORE INTO documents(sha256,title,body,status,reason) "
+                "VALUES(?,?,?,?,?)",
+                (digest, meta["title"], body, "waiting_body" if issue else "pending", issue),
             )
             cur = db.execute(
                 "INSERT OR IGNORE INTO editions(id,received_at,sha256,metadata) VALUES(?,?,?,?)",
                 (key, stamp, digest, _json(meta)),
             )
             revisions += cur.rowcount
-    return {"observed": observed, "revisions": revisions}
+            if rejected:
+                db.execute(
+                    "UPDATE articles SET checked_at=NULL,body_reason=NULL,body_retry_at=NULL "
+                    "WHERE id=?",
+                    (key,),
+                )
+    return {"observed": observed, "revisions": revisions, "unchanged": unchanged, "stale": stale}
 
 
 def _labels(db, key: str, asof: str) -> tuple[list[str], list[str]]:
@@ -228,26 +291,32 @@ def _reason(value, allowed, fallback):
     return value if isinstance(value, str) and value in allowed else fallback
 
 
-def defer_body(root: Path, *, item_id: str, reason: str, retry_at, checked_at) -> None:
+def defer_body(
+    root: Path, *, item_id: str, reason: str, retry_at, checked_at, rejected_sha256=None
+) -> None:
     """획득하지 못한 한 건만 정해진 시각까지 보류한다. None이면 새 링크를 기다린다."""
     stamp = _stamp(checked_at)
     with _db(root, write=True) as db, db:
         db.execute(
             "UPDATE articles SET body_reason=?,body_retry_at=?,checked_at=? WHERE id=? "
-            "AND (checked_at IS NULL OR checked_at<=?)",
+            "AND (checked_at IS NULL OR checked_at<=?) "
+            "AND (? IS NULL OR ?=(SELECT sha256 FROM editions WHERE id=articles.id "
+            "ORDER BY received_at DESC,seq DESC LIMIT 1))",
             (
                 _reason(reason, _BODY_REASONS, "body_unavailable"),
                 _stamp(retry_at) if retry_at else None,
                 stamp,
                 _hash(item_id),
                 stamp,
+                rejected_sha256,
+                rejected_sha256,
             ),
         )
 
 
 def _fetchable(meta: dict) -> bool:
-    urls = [url for url in (meta["url"], meta["alternate_url"]) if url]
-    if not meta["source"].lower().startswith("saveticker"):
+    urls = [url for url in (meta.get("url"), meta.get("alternate_url")) if url]
+    if not (meta.get("source") or "").lower().startswith("saveticker"):
         return bool(urls)
     return any(
         urlsplit(url).hostname not in {"saveticker.com", "www.saveticker.com"} for url in urls
@@ -262,7 +331,10 @@ def waiting_news(root: Path, *, since: datetime, asof: datetime, limit: int = 20
         if db is None or limit < 1:
             return []
         rows = db.execute(
-            "SELECT a.* " + _CURRENT + " AND e.seq IS NULL AND a.observed_at<=:asof "
+            "SELECT a.*,e.sha256 AS rejected_sha256 "
+            + _CURRENT
+            + " AND (e.seq IS NULL OR (d.status='waiting_body' AND d.reason<>'access_denied')) "
+            "AND a.observed_at<=:asof "
             "AND (a.checked_at IS NULL OR a.body_retry_at<=:asof) "
             "ORDER BY a.checked_at IS NOT NULL, coalesce(a.checked_at,a.first_at),a.id",
             bounds,
@@ -276,6 +348,11 @@ def waiting_news(root: Path, *, since: datetime, asof: datetime, limit: int = 20
             out.append(
                 {
                     **meta,
+                    **(
+                        {"rejected_sha256": row["rejected_sha256"]}
+                        if row["rejected_sha256"]
+                        else {}
+                    ),
                     "id": origin_id,
                     "item_id": origin_id,
                     "first_received_at": row["first_at"],
@@ -292,19 +369,37 @@ def waiting_news(root: Path, *, since: datetime, asof: datetime, limit: int = 20
 
 def news_analysis_status(root: Path, *, since: datetime) -> dict:
     """기사 현재판 기준의 작업 건수와 본문 획득 보류 사유를 집계한다."""
-    empty = dict(total=0, waiting_body=0, pending=0, running=0, done=0, failed=0)
+    empty = dict(
+        total=0,
+        waiting_body=0,
+        pending=0,
+        running=0,
+        done=0,
+        failed=0,
+        body_retry_scheduled=0,
+        body_no_retry=0,
+        analysis_retry_scheduled=0,
+        analysis_no_retry=0,
+    )
     counts = {**empty, "unavailable": 0}
     by_source = {}
-    reasons = Counter()
+    body_reasons, analysis_reasons = Counter(), Counter()
     bounds = {"since": _stamp(since), "asof": now_iso(microseconds=True)}
     with _db(root, write=False) as db:
         if db is not None:
-            for state, reason, source, n in db.execute(
+            db.create_function("fetchable", 1, lambda meta: int(_fetchable(json.loads(meta))))
+            for state, reason, scheduled, source, n in db.execute(
                 "SELECT coalesce(d.status,'waiting_body'), "
-                "CASE WHEN e.seq IS NULL THEN a.body_reason END, "
+                "CASE WHEN e.seq IS NULL THEN a.body_reason "
+                "WHEN d.status='waiting_body' AND a.checked_at IS NOT NULL "
+                "THEN coalesce(a.body_reason,d.reason) ELSE d.reason END, "
+                "CASE WHEN e.seq IS NULL OR d.status='waiting_body' THEN "
+                "(coalesce(d.reason,'')<>'access_denied' "
+                "AND (a.checked_at IS NULL OR a.body_retry_at IS NOT NULL) "
+                "AND fetchable(a.metadata)) ELSE d.retry_at IS NOT NULL END, "
                 "json_extract(coalesce(e.metadata,a.metadata),'$.source'),count(*) "
                 + _CURRENT
-                + " GROUP BY 1,2,3",
+                + " GROUP BY 1,2,3,4",
                 bounds,
             ):
                 source = source or "unknown"
@@ -314,10 +409,23 @@ def news_analysis_status(root: Path, *, since: datetime) -> dict:
                 for counter in (counts, origin):
                     counter["total"] += n
                     counter[state] += n
-                if reason:
-                    reasons[reason] += n
+                    if state == "waiting_body":
+                        counter["body_retry_scheduled" if scheduled else "body_no_retry"] += n
+                    elif state == "failed":
+                        counter[
+                            "analysis_retry_scheduled" if scheduled else "analysis_no_retry"
+                        ] += n
+                if state == "waiting_body" and reason:
+                    body_reasons[reason] += n
                     counts["unavailable"] += n
-    return {**counts, "body_reasons": dict(reasons), "by_source": by_source}
+                elif state == "failed":
+                    analysis_reasons[reason or "analysis_error"] += n
+    return {
+        **counts,
+        "body_reasons": dict(body_reasons),
+        "analysis_reasons": dict(analysis_reasons),
+        "by_source": by_source,
+    }
 
 
 def _next_retry(stamp: str, attempt: int) -> str:
@@ -343,7 +451,7 @@ def _claim(db, bounds):
                 "retry_at": blocked,
             }
         rows = db.execute(
-            "SELECT a.id,e.received_at,e.metadata,d.sha256,d.body,d.attempt "
+            "SELECT a.id,e.received_at,e.metadata,d.sha256,d.body,d.attempt,d.reason "
             + _CURRENT
             + " AND (d.status='pending' OR (d.status IN ('running','failed') "
             "AND d.retry_at<=:asof)) "
@@ -353,13 +461,15 @@ def _claim(db, bounds):
         for row in rows:
             meta = json.loads(row["metadata"])
             size = len(meta["title"]) + len(row["body"])
-            if tasks and chars + size > _BATCH_CHARS:
+            isolate = row["reason"] in _ISOLATE
+            if tasks and (isolate or chars + size > _BATCH_CHARS):
                 break
             ticks, markets = _labels(db, row["id"], bounds["asof"])
             tasks.append(
                 (
                     {
                         "id": row["id"],
+                        "isolated_retry": isolate,
                         "sha256": row["sha256"],
                         "title": meta["title"],
                         "body": row["body"],
@@ -375,9 +485,11 @@ def _claim(db, bounds):
                 )
             )
             chars += size
+            if isolate:
+                break
         db.executemany(
-            "UPDATE documents SET status='running',attempt=?,retry_at=?,global_failure=0,"
-            "reason=NULL WHERE sha256=?",
+            "UPDATE documents SET status='running',attempt=?,retry_at=?,"
+            "global_failure=0 WHERE sha256=?",
             [
                 (attempt, _next_retry(bounds["asof"], attempt), doc["sha256"])
                 for doc, attempt in tasks
@@ -433,22 +545,24 @@ def process_news(root: Path, *, since: datetime, analyze: Callable[[list[dict]],
                 results = getattr(exc, "partial_results", {})
             if not isinstance(results, dict):
                 results = {}
-            done = 0
+            done = waiting = 0
             stamp = now_iso(microseconds=True)
-            reason = retry = None
+            last_failure = {}
             with db:
                 for doc, attempt in tasks:
                     value = results.get(doc["id"])
                     if _complete(value):
                         db.execute(
                             "UPDATE documents SET result=?,status='done',analyzed_at=?,"
-                            "retry_at=NULL WHERE sha256=?",
+                            "reason=NULL,retry_at=NULL WHERE sha256=?",
                             (_json(value), stamp, doc["sha256"]),
                         )
                         done += 1
                         continue
                     if isinstance(value, dict) and value.get("error"):
-                        reason = _reason(value["error"], _MODEL_ERRORS, "model_output_invalid")
+                        reason = _reason(
+                            value["error"], _MODEL_ERRORS | _BODY_FAILURES, "model_output_invalid"
+                        )
                         common, retryable = False, True
                     elif failure is not None:
                         reason = _reason(
@@ -458,18 +572,27 @@ def process_news(root: Path, *, since: datetime, analyze: Callable[[list[dict]],
                         retryable = bool(getattr(failure, "retryable", True))
                     else:
                         reason, common, retryable = "model_output_invalid", False, True
-                    retry = _next_retry(stamp, attempt) if retryable else None
+                    if reason in _BODY_FAILURES:
+                        state, retry = "waiting_body", None
+                        waiting += 1
+                    else:
+                        state = "failed"
+                        if reason in _ISOLATE and doc["isolated_retry"]:
+                            retryable = False
+                        retry = _next_retry(stamp, attempt) if retryable else None
+                        last_failure = {"reason": reason, "retry_at": retry}
                     db.execute(
-                        "UPDATE documents SET status='failed',reason=?,global_failure=?,retry_at=? "
+                        "UPDATE documents SET status=?,reason=?,global_failure=?,retry_at=? "
                         "WHERE sha256=?",
-                        (reason, int(common), retry, doc["sha256"]),
+                        (state, reason, int(common), retry, doc["sha256"]),
                     )
             return {
-                "status": "done" if done == len(tasks) else "failed",
+                "status": "failed" if last_failure else "done",
                 "count": len(tasks),
                 "done": done,
-                "failed": len(tasks) - done,
-                **({"reason": reason, "retry_at": retry} if reason else {}),
+                "failed": len(tasks) - done - waiting,
+                "waiting_body": waiting,
+                **last_failure,
             }
     finally:
         release_hold(handle)

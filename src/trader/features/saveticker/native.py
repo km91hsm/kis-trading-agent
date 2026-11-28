@@ -188,7 +188,11 @@ def _project_row(row, kind):
         if k in fields and (v is None or type(v) in (str, int, float, bool))
     }
     if kind in {"news", "detail", "calendar"}:
-        result["content"] = _body(row.get("content"))
+        result["content"] = (
+            {"text": jsonfeed.body_text(row.get("content"))}
+            if kind == "detail"
+            else _body(row.get("content"))
+        )
     if kind in {"news", "detail"}:
         for key in ("source", "channel"):
             value = row.get(key)
@@ -220,7 +224,11 @@ def _project_row(row, kind):
                         "translated": {
                             "ko_KR": {
                                 "title": str(translated.get("title", ""))[:200_000],
-                                "content": _body(translated.get("content")),
+                                "content": (
+                                    {"text": jsonfeed.body_text(translated.get("content"))}
+                                    if kind == "detail"
+                                    else _body(translated.get("content"))
+                                ),
                             }
                         }
                     }
@@ -547,6 +555,14 @@ class NativeSession:
             for detail in details:
                 if not isinstance(detail, dict):
                     _reject("invalid_message")
+                if detail.get("error") == "api_response_too_large":
+                    items = [
+                        x.model_copy(update={"body": "", "detail_status": "body_too_large"})
+                        if x.kind == "news" and x.title == detail.get("title") and not x.body
+                        else x
+                        for x in items
+                    ]
+                    continue
                 items = [
                     dom.news_detail(_clean_html(detail.get("html", "")), x)
                     if x.kind == "news" and x.title == detail.get("title")

@@ -19,6 +19,7 @@ from urllib.parse import parse_qsl, quote, urljoin, urlsplit
 from urllib.robotparser import RobotFileParser
 
 from bs4 import BeautifulSoup
+from bs4.dammit import EncodingDetector
 
 _AGENT = "TraderNewsReader"
 _PACING_LOCK = threading.Lock()
@@ -235,12 +236,31 @@ _PARTIAL = re.compile(
 _BODY = (
     "[itemprop=articleBody],#dic_area,#articeBody,#articleBody,#articleBodyContents,"
     "#article-view-content-div,.article-body,.article_body,.article__body,.story-body,"
+    ".newsdetail .newsbody,.td_sub_read_contents #textinput,"
     ".article_view_sec .view_con .view_con_wrap,[data-testid=article-body]"
 )
 _REDIRECT = re.compile(r"""\s*(?:0(?:\.0+)?|1)\s*;\s*url\s*=\s*["']?([^"']+?)["']?\s*""", re.I)
 
 
+def _html_soup(content):
+    if isinstance(content, bytes):
+        # 일부 외부 광고에 잘못된 바이트가 있어도 문서 전체 문자셋을 추측으로 덮지 않는다.
+        content, bom = EncodingDetector.strip_byte_order_mark(content)
+        encoding = bom or EncodingDetector.find_declared_encoding(content, is_html=True)
+        if encoding:
+            try:
+                content = content.decode(encoding, errors="replace")
+            except (LookupError, UnicodeError):
+                pass
+    return BeautifulSoup(content, "html.parser")
+
+
 def _page_gate(soup):
+    if any(
+        _AI_USE.search(node.get_text(" ", strip=True))
+        for node in soup.select("footer, .article-copy, .news_read_copyright")
+    ):
+        raise BodyUnavailable("access_denied")
     for heading in soup.select("title,h1"):
         label = heading.get_text(" ", strip=True).casefold()
         if re.match(
@@ -330,16 +350,67 @@ def _body_text(target):
     return re.sub(r"\n{3,}", "\n\n", text)
 
 
-def _whole(text):
-    if _PARTIAL.search(text):
-        raise BodyUnavailable("partial_body")
-    if _ACCESS_GATE.search(text):
-        raise BodyUnavailable("access_denied")
+_AI_USE = re.compile(r"(?:AI|인공지능)\s*(?:학습\s*(?:및|·|/)\s*)?(?:활용|이용|분석)\s*금지", re.I)
+_MENU_LINES = {
+    "공지사항",
+    "회사소개",
+    "오시는길",
+    "업무문의",
+    "이용약관",
+    "개인정보처리방침",
+    "저작권보호",
+}
+_CREDIT = re.compile(
+    r"(?:온라인 커뮤니티|유튜브 채널(?:\s+.{1,60})?|"
+    r"(?:사진|자료)\s*(?:제공|출처)\s*[:=].{1,80})",
+    re.I,
+)
+_NOTICE = re.compile(
+    r"(?:<?(?:저작권자\s*[:：©ⓒ(]|copyright\b|©).{0,200}|[가-힣]{2,5} 기자|"
+    r"(?:출처(?: 링크)?\s*[:：]\s*)?https?://\S+|"
+    r"참고\s*[:：].{0,100}(?:정확성을 보증하지 않(?:는다|습니다)|검증하지 않았습니다)\.?)",
+    re.I,
+)
+
+
+def body_issue(title: str, body: str) -> str | None:
+    """본문인지 확정할 수 없는 기수집 텍스트와 새 본문에 같은 기준을 적용한다."""
+    lines = [line.strip().removeprefix("-- ").strip() for line in body.splitlines() if line.strip()]
+    if not lines:
+        return "body_unavailable"
+    if _ACCESS_GATE.search(body):
+        return "access_denied"
+    if _PARTIAL.search(body):
+        return "partial_body"
+    if any(_AI_USE.search(line) and re.search(r"저작권|©|무단.?전재", line) for line in lines):
+        return "access_denied"
+    if "\ufffd" in body:
+        return "unreadable_body"
+    # UTF-8 한글이 PTCP154로 잘못 판독된 기존 판본인지 실제 역변환으로 검사한다.
+    if re.search(r"[\u0400-\u052f]{2}", body):
+        recovered = body[:2400].encode("ptcp154", errors="ignore").decode("utf-8", errors="ignore")
+        if len(re.findall("[가-힣]", recovered)) >= 5:
+            return "unreadable_body"
+    if len(lines) == 1 and " ".join(lines[0].split()) == " ".join(title.split()):
+        return "headline_only"
+    if (
+        all(line.replace(" ", "") in _MENU_LINES for line in lines)
+        or all(_NOTICE.fullmatch(line) for line in lines)
+        or len(set(lines)) == 1
+        and _CREDIT.fullmatch(lines[0])
+    ):
+        return "body_unavailable"
+    return None
+
+
+def _whole(text, title):
+    if issue := body_issue(title, text):
+        raise BodyUnavailable(issue)
     return text
 
 
 def article_text(html, *, url=None):
-    soup = html if isinstance(html, BeautifulSoup) else BeautifulSoup(html, "html.parser")
+    soup = html if isinstance(html, BeautifulSoup) else _html_soup(html)
     _page_gate(soup)
     nodes = []
     for script in soup.select('script[type="application/ld+json"]'):
@@ -348,6 +419,8 @@ def article_text(html, *, url=None):
         except (ValueError, RecursionError):
             continue
     primary = _subject(nodes, url)
+    headline_meta = soup.select_one('meta[property="og:title"]')
+    title = str(headline_meta.get("content") or "") if headline_meta else ""
     explicitly_free = primary and str(primary.get("isAccessibleForFree", "")).casefold() == "true"
     for node in nodes:
         if _restricted(node):
@@ -387,6 +460,10 @@ def article_text(html, *, url=None):
             or primary is not None
         ):
             target = articles[0]
+    if target is not None and "article-body" in target.get("class", ()):
+        inner = target.select("article#article-view-content-div")
+        if len(inner) == 1:
+            target = inner[0]
     if target is not None and url:
         owner = target if target.name == "article" else target.find_parent("article")
         headline = owner.find(["h1", "h2", "h3"]) if owner else None
@@ -394,15 +471,15 @@ def article_text(html, *, url=None):
         if link and _identity(urljoin(url, link["href"])) != _identity(url):
             target = None
     if target is not None:
-        body = _whole(_body_text(target))
+        body = _body_text(target)
         if body:
-            return body
+            return _whole(body, title)
     if primary and isinstance(primary.get("articleBody"), str):
         body = primary["articleBody"].strip()
         if re.search(r"</?(?:p|br|div|table|li)\b", body, re.I):
             body = _body_text(BeautifulSoup(body, "html.parser"))
         if body:
-            return _whole(body)
+            return _whole(body, title)
     raise BodyUnavailable("body_unavailable")
 
 
@@ -423,7 +500,7 @@ def fetch_body(url, *, check_host=None):
         if mime == "redirect":
             url = content
             continue
-        soup = BeautifulSoup(content, "html.parser")
+        soup = _html_soup(content)
         refreshes = [
             tag
             for tag in soup.select("meta[http-equiv][content]")

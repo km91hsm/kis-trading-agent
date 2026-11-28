@@ -317,3 +317,134 @@ def test_read_analyzed_body_obeys_consent_and_asof(tmp_path):
     )
     assert store.analyzed_body(tmp_path, since=SINCE, asof=SINCE, sha256=row["sha256"]) is None
     assert store.analyzed_body(tmp_path, since=now, asof=now, sha256=row["sha256"]) is None
+
+
+def test_repeated_local_failures_are_retried_alone_then_held_until_the_body_changes(
+    tmp_path, monkeypatch
+):
+    from trader.features.ingest import news_analysis_store as store
+    from trader.features.ingest.news_analysis_model import NewsAnalysisError
+
+    now = SINCE + timedelta(hours=1)
+    monkeypatch.setattr(store, "now_iso", lambda **kw: now.isoformat(timespec="microseconds"))
+    store.observe_news(tmp_path, since=SINCE, items=[article(k, body="합성 본문") for k in "ab"])
+    batches = []
+
+    def timeout(items):
+        batches.append(items)
+        raise NewsAnalysisError("model_timeout")
+
+    store.process_news(tmp_path, since=SINCE, analyze=timeout)
+    store.observe_news(tmp_path, since=SINCE, items=[article("c", body="신규 합성")])
+    assert store.process_news(tmp_path, since=SINCE, analyze=analyze)["done"] == 1
+    now += timedelta(days=1)
+    for _ in range(2):
+        outcome = store.process_news(tmp_path, since=SINCE, analyze=timeout)
+        assert outcome["count"] == 1 and outcome["retry_at"] is None
+    assert len(batches[0]) == 2 and all(batch[0]["isolated_retry"] for batch in batches[1:])
+    now += timedelta(days=2)
+    assert store.process_news(tmp_path, since=SINCE, analyze=timeout)["status"] == "idle"
+    status = store.news_analysis_status(tmp_path, since=SINCE)
+    assert status["analysis_reasons"] == {"model_timeout": 2}
+    assert status["analysis_no_retry"] == 2 and status["analysis_retry_scheduled"] == 0
+    store.observe_news(
+        tmp_path, since=SINCE, items=[article("a", body="보완한 새 본문", stamp=now)]
+    )
+    assert store.process_news(tmp_path, since=SINCE, analyze=analyze)["done"] == 1
+
+
+def test_bad_legacy_body_reenters_fetch_queue_once_without_running_a_model(tmp_path, monkeypatch):
+    import sqlite3
+
+    from trader.features.ingest import news_analysis_store as store
+
+    earlier = SINCE + timedelta(hours=1)
+    now = earlier + timedelta(minutes=10)
+    monkeypatch.setattr(store, "now_iso", lambda **kw: now.isoformat(timespec="microseconds"))
+    a = article("a", body="합성 뉴스 a")
+    no_url = article("b", body="합성 뉴스 b", source="saveticker", url=None)
+    store.observe_news(tmp_path, since=SINCE, items=[a, no_url])
+    path = tmp_path / "news-analysis.sqlite3"
+    with sqlite3.connect(path) as db:
+        db.execute("PRAGMA user_version=0")
+        db.execute(
+            "UPDATE documents SET status='failed',reason='incomplete_evidence',"
+            "attempt=9,retry_at=?",
+            ((now + timedelta(days=1)).isoformat(),),
+        )
+    assert store.process_news(tmp_path, since=SINCE, analyze=lambda docs: 1 / 0)["status"] == "idle"
+    status = store.news_analysis_status(tmp_path, since=SINCE)
+    assert status["failed"] == 0 and status["waiting_body"] == 2
+    assert status["body_reasons"] == {"headline_only": 2}
+    assert status["body_retry_scheduled"] == status["body_no_retry"] == 1
+    assert status["by_source"]["saveticker"]["body_no_retry"] == 1
+    (item,) = store.waiting_news(tmp_path, since=SINCE, asof=now)
+    assert item["id"] == "a" and item["rejected_sha256"]
+    unchanged = store.observe_news(
+        tmp_path, since=SINCE, items=[{**item, "received_at": now, "body": a["body"]}]
+    )
+    assert unchanged["unchanged"] == 1 and unchanged["revisions"] == 0
+    assert store.waiting_news(tmp_path, since=SINCE, asof=now + timedelta(minutes=1)) == []
+    now += timedelta(hours=13)
+    (retry,) = store.waiting_news(tmp_path, since=SINCE, asof=now)
+    store.observe_news(
+        tmp_path, since=SINCE, items=[{**retry, "received_at": now, "body": "실제 합성 전문"}]
+    )
+    assert store.process_news(tmp_path, since=SINCE, analyze=analyze)["done"] == 1
+    late = store.observe_news(
+        tmp_path, since=SINCE, items=[{**item, "received_at": now, "body": a["body"]}]
+    )
+    assert late["stale"] == 1
+    assert store.news_analysis_status(tmp_path, since=SINCE)["done"] == 1
+
+
+def test_known_nonarticles_wait_for_source_at_observation_and_respect_access_refusal(tmp_path):
+    from trader.features.ingest import news_analysis_store as store
+
+    store.observe_news(
+        tmp_path,
+        since=SINCE,
+        items=[
+            article("a", body="합성 뉴스 a"),
+            article("b", body="합성 매체 저작권자 © AI 학습 및 활용 금지"),
+        ],
+    )
+    state = store.news_analysis_status(tmp_path, since=SINCE)
+    assert state["pending"] == 0 and state["waiting_body"] == 2
+    assert {r["id"] for r in store.waiting_news(tmp_path, since=SINCE, asof=SINCE)} == {"a"}
+    assert state["body_retry_scheduled"] == state["body_no_retry"] == 1
+
+
+def test_source_without_relevant_text_is_a_body_wait_in_the_job_result(tmp_path):
+    from trader.features.ingest import news_analysis_store as store
+
+    store.observe_news(tmp_path, since=SINCE, items=[article("a", body="혼합 양식 안내 원문")])
+    outcome = store.process_news(
+        tmp_path, since=SINCE, analyze=lambda docs: {docs[0]["id"]: {"error": "no_evidence"}}
+    )
+    assert outcome["status"] == "done" and outcome["waiting_body"] == 1
+    assert outcome["failed"] == outcome["done"] == 0
+    status = store.news_analysis_status(tmp_path, since=SINCE)
+    assert status["body_reasons"] == {"no_evidence": 1}
+    assert status["failed"] == 0 and status["body_retry_scheduled"] == 1
+
+
+def test_native_saveticker_partial_and_subscription_text_wait_for_the_full_article(tmp_path):
+    from trader.features.ingest import news_analysis_store as store
+
+    store.observe_news(
+        tmp_path,
+        since=SINCE,
+        items=[
+            article(
+                "extract", source="saveticker", body="첫 문단입니다.\n[중략]\n마지막 문단입니다."
+            ),
+            article("restricted", source="saveticker", body="첫 문단입니다.\n구독 후 계속 읽기"),
+        ],
+    )
+    counts = store.news_analysis_status(tmp_path, since=SINCE)
+    assert counts["body_reasons"] == {"partial_body": 1, "access_denied": 1}
+    assert counts["pending"] == 0
+    assert [row["id"] for row in store.waiting_news(tmp_path, since=SINCE, asof=SINCE)] == [
+        "extract"
+    ]

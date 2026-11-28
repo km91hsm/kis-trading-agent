@@ -135,3 +135,16 @@ for(const heading of ['접속 환경을 확인하고 있습니다','Checking you
  test('managed challenge heading blocks collection: '+heading,async()=>{const r=await capture(controls+'<h1>'+heading+'</h1>',{stream:'news_all',source:'전체',category:'전체'});assert.equal(r.status,'auth_required');assert.equal(r.html,'');});
 test('managed challenge document title blocks even when profile remains',async()=>{const r=await capture(controls,{stream:'news_all'},w=>w.document.title='Checking your connection');assert.equal(r.status,'auth_required');});
 test('article mention of Cloudflare is ordinary content',async()=>{const r=await capture(controls+'<article>Cloudflare Checking your connection story</article>',{stream:'news_all',source:'전체',category:'전체'});assert.equal(r.status,'partial');});
+
+test('oversized visible detail retains an article marker without partial HTML', async () => {
+    const result = await capture(controls + '<div id="news-tabpanel"><div role="button" data-read="false" aria-label="Headline"></div></div>', { stream: 'news_all', source: '전체', category: '전체' }, w => {
+        w.document.querySelector('[data-read]').addEventListener('click', () => {
+            const el = w.document.createElement('section');
+            el.id = 'detail';
+            el.innerHTML = '<h2>Headline</h2><div class="gap-6 p-6"><p class="whitespace-pre-wrap">' + 'x'.repeat(256 * 1024) + '</p></div>';
+            w.document.body.append(el);
+        });
+        w.document.addEventListener('keydown', e => { if (e.key === 'Escape') w.document.getElementById('detail')?.remove(); });
+    });
+    assert.deepEqual(JSON.parse(JSON.stringify(result.details)), [{ title: 'Headline', error: 'api_response_too_large' }]);
+});

@@ -132,7 +132,7 @@ def test_cash_kr_carries_total_evaluation_as_nav(paper_client, respx_mock):
     assert positions[0].sellable_qty == 10 and positions[0].sell_qty == 10
 
 
-def test_us_balance_and_fills_query_all_three_exchanges(paper_client, respx_mock):
+def test_paper_us_balance_queries_all_three_exchanges(paper_client, respx_mock):
     """US 잔고·체결은 NASD 고정이 아니라 NASD·NYSE·AMEX 를 모두 조회해 합친다(중복 제거)."""
     from .conftest import load
 
@@ -141,7 +141,7 @@ def test_us_balance_and_fills_query_all_three_exchanges(paper_client, respx_mock
     )
     broker = KisBroker(make_account("paper-main", "paper", ["KR", "US"]), paper_client)
     positions = broker.get_positions("US")
-    assert bal.call_count == 3
+    assert [c.request.url.params["OVRS_EXCG_CD"] for c in bal.calls] == ["NASD", "NYSE", "AMEX"]
     tickers = [p.ticker for p in positions]
     assert len(tickers) == len(set(tickers))  # 같은 응답을 세 번 받아도 종목은 한 번
 
@@ -201,3 +201,70 @@ def test_kis_broker_rejects_fo_account(paper_client):
     acct = BrokerAccount(id="paper-fo", env="paper", cano="00000000", asset="fo")
     with pytest.raises(ValueError):
         KisBroker(acct, paper_client)
+
+
+def test_real_us_balance_keeps_exchange_queries(real_client, respx_mock):
+    from .conftest import load
+
+    route = respx_mock.get(real_client.base_url + "/uapi/overseas-stock/v1/trading/inquire-balance")
+    payload = load("balance_us.json")
+    row = payload["output1"][0]
+    payload["output1"] += [dict(row, ovrs_pdno="SYNTH", ovrs_excg_cd="NYSE")]
+    route.mock(return_value=httpx.Response(200, json=payload))
+    broker = KisBroker(make_account("example", "real", ["US"]), real_client)
+    assert [(p.ticker, p.exchange) for p in broker.get_positions("US")] == [
+        ("AAPL", "NAS"),
+        ("SYNTH", "NYS"),
+    ]
+    assert [c.request.url.params["OVRS_EXCG_CD"] for c in route.calls] == ["NASD", "NYSE", "AMEX"]
+
+
+def test_incomplete_us_balance_does_not_report_partial_holdings(paper_client, respx_mock):
+    from trader.kernel.broker.errors import KisApiError
+
+    from .conftest import load
+
+    route = respx_mock.get(
+        paper_client.base_url + "/uapi/overseas-stock/v1/trading/inquire-balance"
+    )
+    route.mock(
+        return_value=httpx.Response(200, headers={"tr_cont": "M"}, json=load("balance_us.json"))
+    )
+    broker = KisBroker(make_account("example", "paper", ["US"]), paper_client)
+    with pytest.raises(KisApiError, match="INCOMPLETE"):
+        broker.get_positions("US")
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        {"ovrs_pdno": "SYN"},
+        {"ovrs_pdno": "SYN", "ovrs_cblc_qty": ""},
+        {"ovrs_pdno": "SYN", "ovrs_cblc_qty": "bad"},
+        {"ovrs_pdno": "SYN", "ovrs_cblc_qty": "-1"},
+        {"ovrs_pdno": "SYN", "ovrs_cblc_qty": "0.5"},
+        {"ovrs_pdno": "SYN", "ovrs_cblc_qty": "NaN"},
+        {"ovrs_pdno": "  ", "ovrs_cblc_qty": "1"},
+        {"ovrs_cblc_qty": "1"},
+    ],
+)
+def test_paper_us_holding_requires_symbol_and_quantity(paper_client, respx_mock, row):
+    from trader.kernel.broker.errors import KisApiError
+    from trader.kernel.broker.tr_ids import path
+
+    route = respx_mock.get(paper_client.base_url + path("OVS_BALANCE"))
+    route.mock(return_value=httpx.Response(200, json={"rt_cd": "0", "output1": [row]}))
+    broker = KisBroker(make_account("synthetic", "paper", ["US"]), paper_client)
+    with pytest.raises(KisApiError) as exc:
+        broker.get_positions("US")
+    assert (exc.value.msg_cd, exc.value.tr_id) == ("INCOMPLETE", "VTTS3012R")
+
+
+def test_paper_us_holdings_keep_explicit_zero_and_empty_stub(paper_client, respx_mock):
+    from trader.kernel.broker.tr_ids import path
+
+    route = respx_mock.get(paper_client.base_url + path("OVS_BALANCE"))
+    payload = {"rt_cd": "0", "output1": [{}, {"ovrs_pdno": "SYN", "ovrs_cblc_qty": "0.0000"}]}
+    route.mock(return_value=httpx.Response(200, json=payload))
+    broker = KisBroker(make_account("synthetic", "paper", ["US"]), paper_client)
+    assert broker.get_positions("US") == []

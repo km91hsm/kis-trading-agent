@@ -11,19 +11,18 @@ def test_boot_ports_has_accounts_and_inputs(project):
         b.conn.close()
 
 
-def test_spot_owns_v6_v9_and_kernel_extends_through_v22():
+def test_spot_owns_its_migrations_and_session_retry_guards():
     from trader.features.spot.feature import FEATURE
 
-    assert FEATURE.tier == "lane" and [m.version for m in FEATURE.migrations] == [6, 9, 19]
+    assert FEATURE.tier == "lane" and [m.version for m in FEATURE.migrations] == [6, 9, 19, 23]
     assert [m.owner for m in FEATURE.migrations] == [
+        "spot",
         "spot",
         "spot",
         "spot",
     ]  # accounts 와 같은 기능 이름 규약
     assert [k.retry_guard for k in FEATURE.session_kinds] == [True, False]  # analyze 만 차단
-    # spot의 마지막은 19다. 커널 execution은 주문가능액·체결 관측 시각·계좌 세대를 추가했다.
-    assert [m.version for m in FEATURE.migrations][-1] == 19
-    assert [m.version for m in all_migrations([FEATURE])][-1] == 22
+    assert [m.version for m in all_migrations([FEATURE])][-1] == 23
 
 
 def test_spot_declares_scan_analyze_job_queue_kinds_and_schedule():
@@ -56,3 +55,82 @@ def test_schedule_template_scan_analyze_and_regime_order(monkeypatch):
     assert RegimeSchedule(**raw["regime"]) == RegimeSchedule()
     assert (raw["regime"]["kr"], raw["scan_analyze"]["kr"]) == ("07:25", "07:30")
     assert raw["regime"]["us"]["time"] == "08:25" and raw["scan_analyze"]["us"]["time"] == "08:30"
+
+
+def test_upgrade_recovers_failed_local_dates_from_previous_fills_runs(project):
+    from trader.kernel.ledger import db, runs
+    from trader.kernel.registry import discover
+
+    conn = db.connect()
+    migrations = all_migrations(discover())
+    try:
+        db.init_schema(conn, [m for m in migrations if m.version <= 22])
+        for _ in range(2):
+            rid = runs.start(conn, "fills_sync")
+            runs.finish(
+                conn,
+                rid,
+                "error",
+                result={
+                    "example": {
+                        "account_id": "example",
+                        "failed_markets": ["US"],
+                        "date": {"KR": "2026-11-28", "US": "2026-11-27"},
+                    },
+                    "other": {
+                        "account_id": "other",
+                        "failed_markets": [],
+                        "date": {"US": "2026-11-27"},
+                    },
+                    "error": "합성 조회 실패",
+                },
+            )
+        db.init_schema(conn, migrations)
+        rows = conn.execute("SELECT account_id, market, day FROM spot_fill_retries").fetchall()
+        assert [tuple(row) for row in rows] == [("example", "US", "2026-11-27")]
+    finally:
+        conn.close()
+
+
+def test_upgrade_replays_only_market_identifiable_lookback_reports(project):
+    from trader.kernel.ledger import db, runs
+    from trader.kernel.registry import discover
+
+    conn = db.connect()
+    migrations = all_migrations(discover())
+
+    def report(account, day, failed):
+        return {"account_id": account, "date": day, "failed_markets": failed}
+
+    try:
+        db.init_schema(conn, [m for m in migrations if m.version <= 22])
+        day = "2026-11-27"
+        initial = {
+            "us-only": report("us-only", {"US": day}, ["US"]),
+            "mixed": report("mixed", {"US": day, "KR": day}, ["US"]),
+            "other": report("other", {"US": day}, ["US"]),
+        }
+        runs.finish(conn, runs.start(conn, "fills_sync"), "error", result=initial)
+        newer = {
+            "us-only": report("us-only", {"US": "2026-11-29"}, []),
+            "us-only:lookback": [report("us-only", day, [])],
+            "mixed": report("mixed", {"KR": "2026-11-29", "US": "2026-11-29"}, []),
+            "mixed:lookback": [
+                report("mixed", day, []),
+                report("mixed", "2026-11-25", ["US"]),
+                report("mixed", "2026-11-26", ["KR"]),
+                report("other", day, []),
+            ],
+        }
+        runs.finish(conn, runs.start(conn, "fills_sync"), "error", result=newer)
+        db.init_schema(conn, migrations)
+        rows = conn.execute(
+            "SELECT account_id, day FROM spot_fill_retries ORDER BY account_id, day"
+        )
+        assert [tuple(row) for row in rows] == [
+            ("mixed", "2026-11-25"),
+            ("mixed", day),
+            ("other", day),
+        ]
+    finally:
+        conn.close()

@@ -147,11 +147,23 @@ test("수동 요청이 없어도 예약 작업과 하위 분석의 실행 단계
   expect(activity!.textContent).toContain("실행 단계 2개");
   expect(activity!.textContent).toContain("요청 대기 0건");
   expect(activity!.textContent).toContain("US");
-  expect(activity!.textContent).toContain("확인 필요 3건");
-  expect(activity!.textContent).toContain("후속 정상 4건");
-  expect(activity!.textContent).toContain("종료 요청 중단 5건");
+  expect(activity!.textContent).toContain("후속 성공 미확인 3회");
+  expect(activity!.textContent).not.toContain("주기 작업 0회");
+  expect(activity!.textContent).toContain("후속 성공 확인 4회");
+  expect(activity!.textContent).toContain("종료 요청 중단 5회");
   expect(activity!.textContent).toContain("합산하지 않습니다");
   expect(root.textContent).toContain("요청 큐 기록");
+});
+
+test("주기 작업 오류를 시도 횟수로 표시하고 같은 대상의 후속 성공으로 처리하지 않는다", async () => {
+  const root = await mount([], { activity: {
+    ...emptyActivity, recent_errors: { total: 26, failed: 26, followed_by_success: 0,
+      interrupted: 0, interval_failures: { news_fulltext_analysis: 24 } },
+  } });
+  const history = root.querySelector('[aria-label="자동 작업 현황"]')!;
+  expect(history.textContent).toContain("기사 전문 분석 24회");
+  expect(history.textContent).toContain("그 외 후속 성공 미확인 2회");
+  expect(history.textContent).toContain("후속 성공 확인 0회");
 });
 
 test("후속 정상 요청은 원문 오류와 후속 시각을 함께 남기고 현재 장애처럼 우선 정렬하지 않는다", async () => {

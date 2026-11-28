@@ -568,3 +568,44 @@ def test_failed_snapshot_is_not_a_collecting_lane(tmp_path):
     assert result["ok"] is True and result["status"] == "error"
     row = json.loads((tmp_path / "runtime/runner-market.json").read_text(encoding="utf-8"))
     assert row["state"] == "error"
+
+
+def test_news_fallback_preserves_details_and_records_oversize_marker(tmp_path):
+    client = session(tmp_path)
+    title = "합성 기사"
+    body = "x" * 200_001 + "마지막 사실"
+    value = {"text": body}
+    for _ in range(12):
+        value = {"children": [value]}
+    row = {"id": "synthetic", "title": title, "source": "save-pick"}
+    for oversized in (True, False):
+        message = snapshot(
+            client,
+            "news_all",
+            page_url="https://www.saveticker.com/news",
+            selection={"loaded": True, "source": "전체", "category": "전체"},
+        )
+        message["json_responses"] = [
+            {
+                "url": "https://www.saveticker.com/api/news/list",
+                "status": 200,
+                "job_id": message["job_id"],
+                "data": {"news_list": [row]},
+            }
+        ]
+        if oversized:
+            message["details"] = [{"title": title, "error": "api_response_too_large"}]
+        else:
+            message["json_responses"].append(
+                {
+                    "url": "https://www.saveticker.com/api/news/detail",
+                    "status": 200,
+                    "job_id": message["job_id"],
+                    "data": {**row, "content": [{"text": "앞"}] * 520 + [value]},
+                }
+            )
+        assert client.handle(message)["ok"]
+        item = json.loads((tmp_path / "data/latest/news_all.json").read_text())["items"][0]
+        assert (item["detail_status"], item["body"]) == (
+            ("body_too_large", "") if oversized else ("ok", "앞\n" * 520 + body)
+        )

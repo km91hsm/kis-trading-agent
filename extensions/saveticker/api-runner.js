@@ -96,6 +96,10 @@ export async function apiCycle({ chrome, token, scheduler, active, request, stor
                         const error = Error(detail?.error || 'api_detail_unverified');
                         if (view.stream !== 'news_all') throw error;
                         detailError = error;
+                        if (detail?.error === 'api_response_too_large') {
+                            details.push({ url: child.request.url, error: detail.error });
+                            continue;
+                        }
                         break;
                     }
                     details.push(detail);
@@ -106,13 +110,22 @@ export async function apiCycle({ chrome, token, scheduler, active, request, stor
             const snapshot = { stream: view.stream, job_id: job.job_id, response, details };
             if (view.stream === 'news_all') snapshot.news_pages = !hostBarrier;
             let result;
-            try {
-                result = await request('api_snapshot', snapshot);
-            } catch (error) {
-                if (!active() || view.stream !== 'news_all' || !details.length ||
-                    !['api_detail_unverified', 'api_shape_unverified', 'api_response_unverified', 'snapshot_too_large'].includes(error?.message)) throw error;
-                detailError = error;
-                result = await request('api_snapshot', { ...snapshot, details: [] });
+            while (true) {
+                try {
+                    result = await request('api_snapshot', snapshot);
+                    break;
+                } catch (error) {
+                    if (!active() || view.stream !== 'news_all' || !snapshot.details.length ||
+                        !['api_detail_unverified', 'api_shape_unverified', 'api_response_unverified', 'snapshot_too_large'].includes(error?.message)) throw error;
+                    detailError = error;
+                    const last = snapshot.details.findLastIndex(d => !d.error);
+                    if (error.message === 'snapshot_too_large' && last >= 0) {
+                        const { url } = snapshot.details[last];
+                        snapshot.details[last] = { url, error: 'api_response_too_large' };
+                    } else {
+                        snapshot.details = [];
+                    }
+                }
             }
             saved = true;
             if (!active()) return;

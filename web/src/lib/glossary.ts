@@ -179,6 +179,7 @@ export const GLOSSARY: Record<string, TermEntry> = {
   "job.fo_session": { label: "파생 세션", help: "파생 아침 판정 세션." },
   "job.fo_monitor": { label: "파생 감시", help: "파생 정규장 감시(매 분)." },
   "job.fo_reconcile": { label: "파생 대사", help: "파생 포지션 대조." },
+  "job.news_fulltext_analysis": { label: "기사 전문 분석", help: "본문을 확보한 기사를 분석합니다." },
   "job.news_collect": { label: "뉴스 수집", help: "시장 뉴스 저장소 수집." },
   "job.universe_members": { label: "유니버스 기록", help: "그날 유니버스·보유 종목을 학습 구성원 이력으로." },
   "job.features_snapshot": { label: "피처 스냅샷", help: "피처 스토어 일일 스냅샷." },

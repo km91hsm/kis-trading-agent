@@ -339,3 +339,82 @@ def test_related_news_widget_alone_is_not_a_story_even_with_article_metadata():
     <article class="related_news"><p>다른 기사 목록</p></article>"""
     with pytest.raises(web.BodyUnavailable, match="body_unavailable"):
         web.article_text(html)
+
+
+def test_declared_html_encoding_survives_broken_bytes_outside_the_article(monkeypatch):
+    import bs4.dammit
+
+    # 배포판의 문자셋 탐지기가 불완전한 바이트를 키릴 문자로 추측하는 경우.
+    monkeypatch.setattr(bs4.dammit, "_chardet_dammit", lambda *args: "ptcp154")
+    raw = (
+        b'<html lang="ko"><head><meta charset="utf-8"></head><body><!--\xff-->'
+        + '<div class="article-body"><p>합성 시장 기사의 원문입니다.</p></div>'.encode()
+        + b"</body></html>"
+    )
+    monkeypatch.setattr(web, "_get", lambda url: ("text/html", raw))
+    assert web.fetch_body("https://press.test/news").text == "합성 시장 기사의 원문입니다."
+
+
+@pytest.mark.parametrize(
+    "markup",
+    [
+        '<div class="newsdetail"><div class="newsbody">첫 문단<br>끝 문단</div></div>'
+        '<article class="black_bar"><p>회사소개</p></article>',
+        '<table><tr><td class="td_sub_read_contents"><div class="read_option_top">공유</div>'
+        '<div id="textinput">첫 문단<br>끝 문단</div></td></tr></table>',
+        '<div class="article-body">이 기사 공유<article id="article-view-content-div">'
+        "첫 문단<br>끝 문단</article><div>관련 목록</div></div>",
+    ],
+)
+def test_publisher_primary_body_excludes_sibling_controls(markup):
+    assert (
+        web.article_text('<meta property="og:type" content="article">' + markup)
+        == "첫 문단\n끝 문단"
+    )
+
+
+@pytest.mark.parametrize(
+    ("title", "body", "reason"),
+    [
+        ("시장 단신", "회사소개\n공지사항\n이용약관\n개인정보 처리방침", "body_unavailable"),
+        ("시장 단신", "유튜브 채널 '합성'\n\n유튜브 채널 '합성'", "body_unavailable"),
+        (
+            "시장 단신",
+            "-- 출처 링크: https://example.org/a\n-- 참고: 원문의 정확성을 보증하지 않는다",
+            "body_unavailable",
+        ),
+        ("시장 단신", "© 합성신문 무단 전재 금지\n홍길동 기자", "body_unavailable"),
+        ("시장 단신", "시장 단신", "headline_only"),
+        (
+            "시장 단신",
+            "합성 발행처가 보낸 기사 본문입니다.".encode().decode("ptcp154"),
+            "unreadable_body",
+        ),
+        ("짧은 뉴스", "금리는 동결됐다.", None),
+        ("러시아 소식", "Рынок открылся без изменений.", None),
+        ("검증", "출처 링크 제공을 의무화하기로 했다.", None),
+        ("검증", "기사는 가격을 확인했다.\n© 합성신문 무단 전재 금지", None),
+    ],
+)
+def test_classify_only_non_article_body(title, body, reason):
+    assert web.body_issue(title, body) == reason
+
+
+def test_copyright_notice_explicitly_forbidding_ai_use_is_respected():
+    doc = (
+        '<div class="article-body">합성 시장 소식.</div>'
+        "<footer>© 합성신문 · AI 학습 및 활용 금지</footer>"
+    )
+    with pytest.raises(web.BodyUnavailable, match="access_denied"):
+        web.article_text(doc)
+
+
+def test_only_credit_is_not_returned_as_a_completed_article():
+    markup = '<div itemprop="articleBody"><p>온라인 커뮤니티</p><p>온라인 커뮤니티</p></div>'
+    with pytest.raises(web.BodyUnavailable, match="body_unavailable"):
+        web.article_text(markup)
+
+
+def test_unicode_bom_precedes_conflicting_meta_charset():
+    html = '<meta charset="iso-8859-1"><div itemprop="articleBody">합성 한글 문장</div>'
+    assert web.article_text(html.encode("utf-8-sig")) == "합성 한글 문장"

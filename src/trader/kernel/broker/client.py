@@ -13,7 +13,7 @@ from typing import Any
 import httpx
 
 from trader.kernel.broker.auth import KisAuth
-from trader.kernel.broker.errors import UNKNOWN_RESPONSE_CODE, KisApiError
+from trader.kernel.broker.errors import PAPER_DELAY_CODE, UNKNOWN_RESPONSE_CODE, KisApiError
 from trader.kernel.broker.tr_ids import BASE_URL, tr_id
 from trader.kernel.config import Env
 
@@ -33,6 +33,7 @@ RATE_PER_SEC: dict[Env, int] = {"real": 20, "paper": 2}
 RATE_WINDOW_S = 1.15
 # 초당 거래건수 초과: EGW00201 은 HTTP 200·500 양쪽으로 온다(실기 확인), EGW00215 는 계좌 원장 한도
 RETRY_CODES = frozenset({"EGW00201", "EGW00215"})
+PAPER_ACCOUNT_READS = frozenset({"OVS_BALANCE", "OVS_CCLD_US"})
 TOKEN_ERROR_CODES = frozenset({"EGW00123", "EGW00121"})  # 만료·유효하지 않은 토큰
 RETRY_WAIT_S = 0.5
 MAX_PAGES = 20  # 연속조회 상한(잔고·체결)
@@ -184,11 +185,26 @@ class KisClient:
         tr = tr_id(tr_name, self.env)
         wait = RETRY_WAIT_S
         token_retried = False
+        delay_retried = False
         read_retries = 0
         for attempt in range(RETRY_MAX + 1):
             try:
                 return self._once(method, path, tr, **kw)
             except KisApiError as e:
+                if (
+                    method == "GET"
+                    and self.env == "paper"
+                    and e.msg_cd == PAPER_DELAY_CODE
+                    and tr_name in PAPER_ACCOUNT_READS
+                    and not delay_retried
+                    and attempt < RETRY_MAX
+                ):
+                    delay_retried = True
+                    logger.warning(
+                        "KIS 모의 조회 지연 %s(%s), %.1f초 후 재조회", e.msg_cd, tr, RETRY_WAIT_S
+                    )
+                    self._sleep(RETRY_WAIT_S)
+                    continue
                 if (
                     method == "GET"
                     and e.msg_cd in {"NETWORK", UNKNOWN_RESPONSE_CODE}
@@ -240,6 +256,17 @@ class KisClient:
             data, headers = self._request_full(
                 "GET", path, tr_name, params=params, extra_headers=extra
             )
+            if strict and self.env == "paper" and tr_name in PAPER_ACCOUNT_READS:
+                # 중간 페이지의 행 누락도 무보유·미체결로 오판하지 않는다. [{}] 스텁은 빈 행이다.
+                raw = data.get(output_key)
+                if isinstance(raw, dict):
+                    data[output_key] = [raw] if raw else []
+                elif not isinstance(raw, list) or any(not isinstance(r, dict) for r in raw):
+                    raise KisApiError(
+                        "INCOMPLETE",
+                        f"모의 조회 응답에 {output_key} 행이 없습니다",
+                        tr_id(tr_name, self.env),
+                    )
             if merged is None:
                 merged = data
             else:

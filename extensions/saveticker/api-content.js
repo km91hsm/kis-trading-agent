@@ -17,6 +17,22 @@
         if (typeof value === 'object') return Object.fromEntries(Object.entries(value).filter(([k]) => KEYS.has(k)).map(([k, v]) => [k, project(v, depth + 1)]));
         return null;
     }
+    function articleBody(value) {
+        // 2 MiB 응답 제한을 이미 통과한 상세 본문에서 텍스트 구조만 전달한다.
+        while (value && typeof value === 'object') {
+            if (Array.isArray(value)) {
+                if (value.length !== 1) return value.map(articleBody);
+                value = value[0];
+                continue;
+            }
+            if (typeof value.text === 'string') return { text: value.text };
+            const children = value.children ?? value.content ?? value.body;
+            if (Array.isArray(children) && children.length > 1)
+                return { children: children.map(articleBody) };
+            value = children;
+        }
+        return typeof value === 'string' ? value : null;
+    }
     function allowed(r) {
         if (r?.method !== 'GET' || r.max_bytes !== (r.kind === 'pdf' ? PDF_MAX : MAX)) return false;
         try {
@@ -188,6 +204,11 @@
                     return { url: r.url, status: 200, content_type: type, data: { groups: data.groups.map(g => ({ groupId: g.groupId, isDefault: g.isDefault })) } };
                 }
                 const projected = project(data);
+                if (job.request.kind === 'news_detail') {
+                    if (data.content != null) projected.content = articleBody(data.content);
+                    const ko = data.translations?.translated?.ko_KR;
+                    if (ko?.content != null) projected.translations.translated.ko_KR.content = articleBody(ko.content);
+                }
                 if (job.request.kind === 'news' && Array.isArray(projected.news_list)) {
                     projected.news_list.forEach((row, index) => {
                         const source = data.news_list[index];

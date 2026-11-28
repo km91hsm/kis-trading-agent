@@ -497,3 +497,24 @@ def test_known_order_numbers_are_not_candidates_for_unknown_orders(conn):
     fills_mod.sync_fills(conn, broker, acct, D, now=_at(5))
     fills_mod.sync_fills(conn, broker, acct, D, now=_at(6))
     assert conn.execute("SELECT status FROM orders WHERE id=?", (oid,)).fetchone()[0] == "failed"
+
+
+def test_past_day_retries_rotate_and_keep_registration_boundary(conn):
+    now = datetime(2026, 11, 28, 12, tzinfo=UTC)
+    for day, attempted in [
+        ("2026-11-20", "2026-11-20T16:00:00+00:00"),
+        ("2026-11-23", "2026-11-28T11:55:00+00:00"),
+        ("2026-11-24", "2026-11-28T09:00:00+00:00"),
+        ("2026-11-25", "2026-11-28T08:00:00+00:00"),
+    ]:
+        conn.execute(
+            "INSERT INTO spot_fill_retries VALUES(?,?,?,?)", ("example", "US", day, attempted)
+        )
+    kwargs = {"now": now, "paper": True, "registered_at": "2026-11-23T00:00:00+00:00"}
+    assert fills_mod.stale_open_days(conn, "example", "US", now.date(), cap=1, **kwargs) == [
+        date(2026, 11, 25)
+    ]
+    assert fills_mod.stale_open_days(conn, "example", "US", now.date(), cap=10, **kwargs) == [
+        date(2026, 11, 25),
+        date(2026, 11, 24),
+    ]

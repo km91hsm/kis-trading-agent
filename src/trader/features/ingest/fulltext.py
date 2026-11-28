@@ -7,6 +7,7 @@ from collections import Counter
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from functools import partial
+from urllib.parse import urlsplit
 
 from trader.features.ingest import fulltext_web
 from trader.features.ingest import news_analysis_store as store
@@ -99,6 +100,9 @@ def sync_news(conn, *, since, now, capture_root):
                         t + ".KR" if market == "KR" and not t.isdigit() else t for t in tickers
                     ],
                     "body": item.get("body") or "",
+                    "body_reason": "body_too_large"
+                    if item.get("detail_status") == "body_too_large"
+                    else None,
                 }
             )
     if items:
@@ -147,7 +151,9 @@ def fetch_waiting(conn, *, since, now, cancel=None):
         urls = list(dict.fromkeys(u for u in [item.get("url"), item.get("alternate_url")] if u))
         google = item.get("source") == "google_rss"
         if google and item.get("alternate_url"):
-            urls = [item["alternate_url"]]
+            # 판본 재수집에서는 해결된 발행처 URL이 앞에, 최초 RSS 링크가 뒤에 올 수 있다.
+            direct = [u for u in urls if urlsplit(u).hostname != "news.google.com"]
+            urls = direct or urls[:1]
         for url in urls:
             try:
                 if google and item.get("publisher_url") and not item.get("alternate_url"):
@@ -175,7 +181,13 @@ def fetch_waiting(conn, *, since, now, cancel=None):
                     and not retry_at
                 ):
                     retry_at = now + timedelta(hours=1)
-                if reason in {"aggregator_link", "body_unavailable", "partial_body"}:
+                if reason in {
+                    "aggregator_link",
+                    "body_unavailable",
+                    "partial_body",
+                    "headline_only",
+                    "unreadable_body",
+                }:
                     retry_at = now + timedelta(hours=12)
                 if (
                     len(urls) > 1
@@ -190,30 +202,38 @@ def fetch_waiting(conn, *, since, now, cancel=None):
                 ):
                     continue
                 store.defer_body(
-                    root, item_id=item["id"], reason=reason, retry_at=retry_at, checked_at=now
+                    root,
+                    item_id=item["id"],
+                    reason=reason,
+                    retry_at=retry_at,
+                    checked_at=now,
+                    rejected_sha256=item.get("rejected_sha256"),
                 )
                 counts[reason] += 1
                 break
             stamp = datetime.now(UTC)
             # 조회 잡 스레드 대기 동안 수신 시각은 지나갈 수 있다.
-            for market in item.get("markets") or [item.get("market")]:
-                store.observe_news(
-                    root,
-                    since=since,
-                    items=[
-                        {
-                            **item,
-                            "market": market,
-                            "received_at": stamp,
-                            "body": body.text,
-                            "url": body.url,
-                            "alternate_url": item["url"]
-                            if item["url"] != body.url
-                            else item.get("alternate_url"),
-                        },
-                    ],
-                )
-            counts["acquired"] += 1
+            received = store.observe_news(
+                root,
+                since=since,
+                items=[
+                    {
+                        **item,
+                        "received_at": stamp,
+                        "body": body.text,
+                        "url": body.url,
+                        "alternate_url": item["url"]
+                        if item["url"] != body.url
+                        else item.get("alternate_url"),
+                    }
+                ],
+            )
+            if received["unchanged"]:
+                counts["unchanged"] += 1
+            elif received["stale"]:
+                counts["stale"] += 1
+            else:
+                counts["acquired"] += 1
             break
     control.set_flag(conn, key, cooldown)
     return dict(counts)

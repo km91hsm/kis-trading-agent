@@ -286,6 +286,24 @@ def test_queue_tick_marks_error_and_runs_row_on_exception(env, conn):
     assert run["kind"] == "train" and run["status"] == "error"
 
 
+def test_queue_and_interval_same_kind_keep_unattributed_errors_in_history(env, conn):
+    from trader.kernel.daemon.activity import snapshot
+
+    env.feature = replace(
+        env.feature,
+        jobs=(spec(id="collect", kind="collect", trigger="interval", interval_s=60,
+                   body=lambda ctx, job: {"error": "예약 실패"}),),
+        queue_kinds=(env.deps.queue.kinds["collect"],),
+    )
+    env.box.bodies["collect"] = lambda deps, params, progress: {"error": "수동 실패"}
+    enqueue(env, conn, "collect", {})
+    env.tick("fast")
+    run_job(conn, env.job("collect"), env.deps, stop_event=env.deps.stop_event)
+    counts = snapshot(conn, datetime.now(UTC), [env.feature])["recent_errors"]
+    assert counts["total"] == counts["failed"] == 2
+    assert counts["interval_failures"] == {}
+
+
 def test_queue_tick_skips_while_heavy_lock_held(env, conn):
     enqueue(env, conn, "train", {})
     with env.deps.queue.heavy_lock:

@@ -257,14 +257,22 @@ class BrowserApiSession:
         if "base_hash" in job:
             fail("api_already_prepared")
         reports = job["view"]["stream"] == "news_reports"
-        previous = {} if reports else self.owner.store.cached_news_details(items, asof=now())
+        previous = {} if reports else self.owner.store.news_detail_history(items, asof=now())
         rows = response["data"]["reports" if reports else "news_list"]
         children = []
-        for row, item in zip(rows, items, strict=True):
+        candidates = list(zip(rows, items, strict=True))
+        if previous:
+            # 처음 보는 기사부터, 크기 제한으로 보류된 기사는 마지막 상세 확인이 오래된 순서로.
+            candidates.sort(
+                key=lambda pair: previous[pair[1].id][0] if pair[1].id in previous else 0
+            )
+        for row, item in candidates:
             if reports:
                 if self.owner._cached_report(item).attachment:
                     continue
-            elif item.detail_status == "ok" or item.id in previous:
+            elif item.detail_status == "ok" or (
+                item.id in previous and previous[item.id][1].detail_status == "ok"
+            ):
                 continue
             source = str(row["id"])
             if not re.fullmatch(r"\d{1,20}" if reports else r"[A-Za-z0-9_-]{1,128}", source):
@@ -303,8 +311,14 @@ class BrowserApiSession:
                 fail("api_detail_unverified")
             seen.add(response["url"])
             child = mapped[response["url"]]
-            data = api_contract.validate_response(child["request"], response)
             item = base[child["item_id"]]
+            if child["request"]["kind"] == "news_detail" and response == {
+                "url": child["request"]["url"],
+                "error": "api_response_too_large",
+            }:
+                updates[item.id] = item.model_copy(update={"detail_status": "body_too_large"})
+                continue
+            data = api_contract.validate_response(child["request"], response)
             if child["request"]["kind"] == "news_detail":
                 if str(data.get("id")) != child["source_id"]:
                     fail("api_detail_unverified")

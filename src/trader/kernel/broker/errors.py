@@ -5,6 +5,7 @@ from __future__ import annotations
 # 요청이 서버에 닿은 뒤 응답을 못 받은 실패(ReadTimeout 등). 주문이 접수됐을 수 있어
 # NETWORK(보내지도 못함)와 구분하고, executor 는 이 주문을 failed 가 아닌 unknown 으로 남긴다.
 UNKNOWN_RESPONSE_CODE = "NETWORK_UNKNOWN"
+PAPER_DELAY_CODE = "90020000"
 
 
 class KisApiError(Exception):
@@ -21,3 +22,9 @@ class KisApiError(Exception):
         self.tr_id = tr_id
         suffix = f" [{tr_id}]" if tr_id else ""
         super().__init__(f"{msg_cd}: {msg1}{suffix}")
+
+    @property
+    def diagnostic(self) -> str:
+        """운영 점검에 남길 오류 코드와 조회 거래 ID."""
+        label = "모의투자 서비스 지연 " if self.msg_cd == PAPER_DELAY_CODE else ""
+        return label + " ".join(filter(None, (self.msg_cd, self.tr_id)))

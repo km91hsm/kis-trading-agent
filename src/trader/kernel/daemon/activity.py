@@ -4,8 +4,13 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections import Counter
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
-from typing import Literal
+from typing import Literal, TypedDict
+
+from trader.kernel.daemon.catalog import with_kernel
+from trader.kernel.registry.types import Feature
 
 Source = Literal["runs", "job_requests"]
 _STOP_MESSAGES = (
@@ -150,7 +155,25 @@ def annotate(conn: sqlite3.Connection, rows: list[dict], *, source: Source) -> l
     return out
 
 
-def recent_errors(conn: sqlite3.Connection, now: datetime) -> dict[str, int]:
+class ErrorCounts(TypedDict):
+    total: int
+    failed: int
+    interrupted: int
+    followed_by_success: int
+    interval_failures: dict[str, int]
+
+
+def interval_kinds(features: Sequence[Feature]) -> set[str]:
+    """정상 실행을 하트비트에만 남기는 주기 작업의 종류. 다른 실행과 이름이 겹치면 제외한다."""
+    catalog = with_kernel(features)
+    specs = [spec for feature in catalog for spec in feature.jobs]
+    other = {s.kind for s in specs if s.trigger != "interval"}
+    other.update(s.runs_kind for f in catalog for s in f.session_kinds)
+    other.update(q.kind for f in catalog for q in f.queue_kinds)
+    return {s.kind for s in specs if s.trigger == "interval"} - other
+
+
+def recent_errors(conn: sqlite3.Connection, now: datetime, interval: set[str]) -> ErrorCounts:
     """최근 24시간에 시작한 error 행 내역. 중단도 이력 건수에 남긴다."""
     since = (now - timedelta(hours=24)).isoformat()
     rows = [dict(r) for r in conn.execute(
@@ -158,13 +181,19 @@ def recent_errors(conn: sqlite3.Connection, now: datetime) -> dict[str, int]:
         "AND julianday(started_at) >= julianday(?) AND julianday(started_at) <= julianday(?)",
         (since, now.isoformat()),
     )]
-    counts = {"total": len(rows), "failed": 0, "interrupted": 0, "followed_by_success": 0}
+    counts: Counter[str] = Counter()
+    by_interval: Counter[str] = Counter()
     for row in annotate(conn, rows, source="runs"):
         counts[row["outcome"]] += 1
-    return counts
+        if row["outcome"] == "failed" and row["kind"] in interval:
+            by_interval[row["kind"]] += 1
+    return ErrorCounts(
+        total=len(rows), failed=counts["failed"], interrupted=counts["interrupted"],
+        followed_by_success=counts["followed_by_success"], interval_failures=dict(by_interval),
+    )
 
 
-def snapshot(conn: sqlite3.Connection, now: datetime) -> dict:
+def snapshot(conn: sqlite3.Connection, now: datetime, features: Sequence[Feature]) -> dict:
     """실행 단계와 요청은 중첩될 수 있으므로 개수를 합치지 않는다."""
     running = [dict(r) for r in conn.execute(
         "SELECT * FROM runs WHERE status='running' ORDER BY started_at, id"
@@ -179,5 +208,5 @@ def snapshot(conn: sqlite3.Connection, now: datetime) -> dict:
         "running_runs": annotate(conn, running, source="runs"),
         "queued_requests": counts.get("queued", 0),
         "running_requests": counts.get("running", 0),
-        "recent_errors": recent_errors(conn, now),
+        "recent_errors": recent_errors(conn, now, interval_kinds(features)),
     }

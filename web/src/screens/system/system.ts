@@ -210,7 +210,7 @@ export type ActivityResp = {
   running_runs: Run[];
   queued_requests: number;
   running_requests: number;
-  recent_errors: { total: number; failed: number; interrupted: number; followed_by_success: number };
+  recent_errors: { total: number; failed: number; interrupted: number; followed_by_success: number; interval_failures?: Record<string, number> };
 };
 
 export type Call = {

@@ -171,7 +171,7 @@ def job_activity(request: Request) -> dict:
     """자동 실행 단계·요청 큐·24시간 오류 이력을 별도로 조회한다."""
     deps = request.app.state.deps
     with closing(deps.conn_factory()) as conn:
-        return activity.snapshot(conn, deps.now())
+        return activity.snapshot(conn, deps.now(), deps.features)
 
 
 @router.post("/jobs", dependencies=WRITE)

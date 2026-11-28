@@ -37,11 +37,13 @@ _LAST_GOOD_SQL = (
 )
 
 _CACHED_NEWS_DETAIL_SQL = (
-    "SELECT payload FROM revisions WHERE stream='news_all' AND item_id=? AND received_at<=? "
+    "SELECT seq,payload FROM revisions WHERE stream='news_all' AND item_id=? AND received_at<=? "
     "AND json_extract(payload,'$.kind')='news' "
     "AND COALESCE(json_extract(payload,'$.published_at'), received_at)<=? "
     "AND (? IS NULL OR json_extract(payload,'$.published_at')=?) "
-    "AND json_extract(payload,'$.detail_status')='ok' AND TRIM(json_extract(payload,'$.body'))<>'' "
+    "AND ((json_extract(payload,'$.detail_status')='ok' "
+    "AND TRIM(json_extract(payload,'$.body'))<>'') "
+    "OR json_extract(payload,'$.detail_status')='body_too_large') "
     "ORDER BY seq DESC LIMIT 1"
 )
 
@@ -534,11 +536,15 @@ class Store:
                 resolved.append(item.model_copy(update={"id": canonical}))
         return resolved
 
-    def cached_news_details(self, items: list[Item], *, asof: datetime) -> dict[str, Item]:
-        """수신한 기사 ID별로 그 시점까지 저장된 가장 최근 본문을 찾는다."""
+    def news_detail_history(
+        self, items: list[Item], *, asof: datetime
+    ) -> dict[str, tuple[int, Item]]:
+        """기사마다 마지막으로 확인한 상세의 순번과 완전 수신·크기 제한 결과를 찾는다."""
         if asof.tzinfo is None:
             raise ValueError("asof에 시간대가 필요합니다")
-        pending = [item for item in items if not item.body]
+        pending = [
+            item for item in items if not item.body and item.detail_status != "body_too_large"
+        ]
         if not pending:
             return {}
         stamp = asof.astimezone(UTC).isoformat()
@@ -550,12 +556,17 @@ class Store:
                     _CACHED_NEWS_DETAIL_SQL, (item.id, stamp, stamp, published, published)
                 ).fetchone()
                 if row:
-                    cached[item.id] = Item.model_validate_json(row["payload"])
+                    known = Item.model_validate_json(row["payload"])
+                    cached[item.id] = (row["seq"], known)
         return cached
 
     def reuse_news_details(self, items: list[Item], *, asof: datetime) -> list[Item]:
         """새 목록의 기사에 기존 본문을 채워 상세 조회 실패 시에도 보존한다."""
-        cached = self.cached_news_details(items, asof=asof)
+        cached = {
+            key: item
+            for key, (_, item) in self.news_detail_history(items, asof=asof).items()
+            if item.detail_status == "ok"
+        }
         return [
             item.model_copy(
                 update={

@@ -17,6 +17,7 @@ from decimal import Decimal
 from typing import Any
 
 from trader.features.spot import labels
+from trader.kernel.broker.errors import KisApiError
 from trader.kernel.broker.models import Fill
 from trader.kernel.config.market_hours import market_close
 from trader.kernel.config.time import MARKET_TZ
@@ -31,6 +32,7 @@ logger = logging.getLogger("trader.spot")
 # 8일 넘게 꺼져 있던 뒤의 접수·unknown 주문도 다시 조회해 마감 뒤 expired 로 정리한다.
 # 상한 밖 날짜는 앞의 주문이 정리된 다음 실행이 이어 본다
 STALE_QUERY_CAP = 10
+FILL_RETRY_INTERVAL = timedelta(minutes=15)
 # 응답 없는 주문이 KIS 당일 주문 목록에 없을 때 "접수 안 됨" 으로 확정하기까지 기다리는 시간
 # (KIS 반영 지연을 미접수로 오판하지 않게)
 UNKNOWN_GRACE = timedelta(minutes=2)
@@ -240,17 +242,36 @@ def stale_open_days(
     today: date,
     *,
     cap: int = STALE_QUERY_CAP,
+    now: datetime | None = None,
+    paper: bool = False,
+    registered_at: str | None = None,
 ) -> list[date]:
-    """오늘(현지) 이전에 아직 살아 있는(접수·부분체결·응답없음) 주문이 있는 현지 날짜들(오래된 순,
-    실행당 `cap` 개). 그날 체결 동기화가 실패하거나 놓치면 다음 날부터는 오늘만 조회해 영구히
-    '접수' 로 남던 주문을 다시 조회한다."""
+    """미정리 주문과 조회 실패 날짜를 합친다. 방금 실패한 날은 쉬고 오래 기다린 날을 먼저 본다."""
     hi, _ = xledger.day_bounds(today, market)
     rows = conn.execute(
         "SELECT DISTINCT created_at FROM orders WHERE account_id=? AND market=? "
         "AND status IN ('accepted','partial','unknown') AND created_at < ?",
         (account_id, market, hi),
-    ).fetchall()
-    days = sorted({_day_for(market, datetime.fromisoformat(r[0])) for r in rows})
+    )
+    candidates = {_day_for(market, datetime.fromisoformat(r[0])) for r in rows}
+    attempts = (
+        {
+            date.fromisoformat(row["day"]): datetime.fromisoformat(row["last_attempt_at"])
+            for row in conn.execute(
+                "SELECT day, last_attempt_at FROM spot_fill_retries "
+                "WHERE account_id=? AND market=? AND day < ? AND last_attempt_at >= ?",
+                (account_id, market, today.isoformat(), registered_at or ""),
+            )
+        }
+        if paper and market == "US"
+        else {}
+    )
+    cutoff = (now or datetime.now(UTC)) - FILL_RETRY_INTERVAL
+    oldest = datetime.min.replace(tzinfo=UTC)
+    days = sorted(
+        (day for day in candidates.union(attempts) if attempts.get(day, oldest) <= cutoff),
+        key=lambda day: (attempts.get(day, oldest), day),
+    )
     if len(days) > cap:
         logger.warning(
             "미정리 주문 날짜 %d개 중 %d개만 이번에 조회 %s %s (나머지는 다음 실행)",
@@ -344,9 +365,10 @@ def sync_fills(
     replaced = 0
     expired = 0
     updated: set[int] = set()
-    failed: list[str] = []  # 조회 실패 시장(호출자가 '체결 확인됨' 으로 보지 않게)
+    errors: dict[str, str] = {}
     days = {m: _day_for(m, d) for m in account.markets}
     for market in account.markets:
+        recover_day = market == "US" and account.env == "paper"
         resolve_unknown(
             conn, broker, account.id, market, days[market], now=now(), notifier=notifier
         )
@@ -354,7 +376,20 @@ def sync_fills(
             fills = broker.get_fills(market, days[market])
         except Exception as e:  # noqa: BLE001 - 한 시장 실패가 다른 시장을 막지 않는다
             logger.warning("체결 조회 실패 %s %s: %s", account.id, market, e)
-            failed.append(market)
+            errors[market] = e.diagnostic if isinstance(e, KisApiError) else type(e).__name__
+            if recover_day:
+                with conn:
+                    conn.execute(
+                        "INSERT INTO spot_fill_retries(account_id, market, day, last_attempt_at) "
+                        "VALUES(?,?,?,?) ON CONFLICT(account_id, market, day) DO UPDATE SET "
+                        "last_attempt_at=excluded.last_attempt_at",
+                        (
+                            account.id,
+                            market,
+                            days[market].isoformat(),
+                            now().astimezone(UTC).isoformat(),
+                        ),
+                    )
             continue
         for f in fills:
             oid = _order_id_for(conn, account.id, f, notifier=notifier)
@@ -391,6 +426,12 @@ def sync_fills(
                 updated.add(oid)
         if _session_closed(market, days[market], now()):
             expired += expire_unfilled(conn, account.id, market, days[market])
+        if recover_day:
+            with conn:
+                conn.execute(
+                    "DELETE FROM spot_fill_retries WHERE account_id=? AND market=? AND day=?",
+                    (account.id, market, days[market].isoformat()),
+                )
     return {
         "account_id": account.id,
         "date": (
@@ -402,5 +443,6 @@ def sync_fills(
         "updated": replaced,
         "orders_updated": len(updated),
         "expired": expired,
-        "failed_markets": failed,
+        "failed_markets": list(errors),
+        **({"read_errors": errors} if errors else {}),
     }
