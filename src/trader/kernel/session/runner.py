@@ -605,7 +605,7 @@ def _run_session_once(
         bash_ms = bash_timeout_ms(settings, [p for _, _, p in research])
         # 도구 명령(`python -m trader tool`·번들 `trader tool`)이 풀리도록 그 디렉터리를 PATH 앞에
         env = {
-            **os.environ,
+            **claude_bin_mod.child_env(bin_path),  # 장기 OAuth 토큰(secrets/.env)이 있으면 포함
             "CLAUDE_CODE_RETRY_WATCHDOG": "1",
             # tool 서브프로세스가 상속한다. "0" 일 때만 실제 주문·승인 요청 (LLM 인자 의존 없음)
             "TRADER_DRY_RUN": "1" if spec.dry_run else "0",

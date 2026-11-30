@@ -56,6 +56,26 @@ def child_path(bin_path: Path, base: str | None = None) -> str:
     return os.pathsep.join(parts)
 
 
+OAUTH_TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN"
+
+
+def child_env(bin_path: Path, *, secrets_path: Path | None = None) -> dict[str, str]:
+    """claude 자식 프로세스의 env: 현재 env + `child_path`. 프로세스 env 에 장기 OAuth 토큰
+    (`claude setup-token`)이 없고 `secrets/.env` 에 있으면 그것을 넣는다 — 데몬 세션이 키체인
+    로그인 만료와 무관하게 돈다. 없거나 `.env` 를 못 읽으면 키체인 로그인 그대로."""
+    env = {**os.environ, "PATH": child_path(bin_path)}
+    if not (env.get(OAUTH_TOKEN_ENV) or "").strip():
+        from trader.kernel.config.secrets import load_secrets
+
+        try:
+            token = load_secrets(secrets_path).get(OAUTH_TOKEN_ENV)
+        except ConfigError:
+            token = None
+        if token:
+            env[OAUTH_TOKEN_ENV] = token
+    return env
+
+
 def find_claude(override: str | None = None) -> Path:
     """override 경로가 있으면 그것을 쓰고, 없으면 PATH(Windows 는 .cmd/.exe 우선), 그다음 흔한
     설치 위치(`_known_locations`)에서 찾는다."""
