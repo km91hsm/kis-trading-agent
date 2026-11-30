@@ -74,3 +74,42 @@ def test_child_path_adds_claude_dir_and_brew(tmp_path):
     p = claude_bin.child_path(tmp_path / "bin" / "claude", os.pathsep.join(["/usr/bin", "/bin"]))
     parts = p.split(os.pathsep)
     assert parts[:2] == ["/usr/bin", "/bin"] and str(tmp_path / "bin") in parts
+
+
+# --- child_env: 장기 OAuth 토큰(`claude setup-token`)을 secrets/.env 에서 자식에게 ---------
+
+
+def _env_file(tmp_path: Path, body: str) -> Path:
+    p = tmp_path / ".env"
+    p.write_text(body, encoding="utf-8")
+    return p
+
+
+def test_child_env_injects_oauth_token_from_env_file(monkeypatch, tmp_path):
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    f = _env_file(tmp_path, "CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-fake\n")
+    env = claude_bin.child_env(tmp_path / "claude", secrets_path=f)
+    assert env["CLAUDE_CODE_OAUTH_TOKEN"] == "sk-ant-oat01-fake"
+    assert env["PATH"] == claude_bin.child_path(tmp_path / "claude")
+
+
+def test_child_env_without_token_falls_back_to_keychain_login(monkeypatch, tmp_path):
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    f = _env_file(tmp_path, "WEB_TOKEN=x\n")
+    env = claude_bin.child_env(tmp_path / "claude", secrets_path=f)
+    assert "CLAUDE_CODE_OAUTH_TOKEN" not in env
+
+
+def test_child_env_process_env_wins_over_env_file(monkeypatch, tmp_path):
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "from-process")
+    f = _env_file(tmp_path, "CLAUDE_CODE_OAUTH_TOKEN=from-file\n")
+    env = claude_bin.child_env(tmp_path / "claude", secrets_path=f)
+    assert env["CLAUDE_CODE_OAUTH_TOKEN"] == "from-process"
+
+
+def test_child_env_broken_env_file_does_not_block_session(monkeypatch, tmp_path):
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    f = tmp_path / ".env"
+    f.write_bytes("X=한".encode("cp949", errors="ignore") + b"\xff\xfe\n")
+    env = claude_bin.child_env(tmp_path / "claude", secrets_path=f)
+    assert "CLAUDE_CODE_OAUTH_TOKEN" not in env

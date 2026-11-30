@@ -981,3 +981,17 @@ def test_run_session_opens_scope_file_for_the_session_and_closes_it(project, con
     assert sc["kind"] == KIND.kind and sc["dry_run"] is False
     assert sc["market"] == "KR" and sc["tickers"] == ["005930"]
     assert not seen["path"].exists()
+
+
+def test_run_session_passes_oauth_token_from_env_file(project, conn, monkeypatch):
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    (project / "secrets" / ".env").write_text("CLAUDE_CODE_OAUTH_TOKEN=tok\n", encoding="utf-8")
+    seen = {}
+
+    def fake_runner(cmd, **kw):
+        seen["env"] = kw["env"]
+        return _ok_result()
+
+    assert _run(spec(), make_ctx(project, conn), runner=fake_runner).ok
+    assert seen["env"]["CLAUDE_CODE_OAUTH_TOKEN"] == "tok"
+    assert seen["env"]["PATH"].split(os.pathsep)[0] == str(Path(sys.executable).parent)
