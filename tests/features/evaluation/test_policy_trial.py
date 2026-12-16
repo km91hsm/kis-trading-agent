@@ -476,7 +476,16 @@ def test_forward_end_to_end_with_synthetic_prices_only(conn, project, settings, 
     from trader.features.evaluation import policy_trial as t
     from trader.kernel.ledger import db
 
-    prices = frame()
+    prices = frame(21)
+    prices["date"] = prices.date.map(
+        dict(
+            zip(
+                sorted(prices.date.unique()),
+                pd.bdate_range(end="2026-10-21", periods=21),
+                strict=True,
+            )
+        )
+    )
     clock = datetime(2026, 10, 21, 22, tzinfo=UTC)
     t.ml.pit_record(conn, market="KR", tickers=list("0123456789"), day=date(2026, 10, 21))
     monkeypatch.setattr(
@@ -723,3 +732,106 @@ def test_signal_window_can_send_missing_volume_outside_20_days(conn, project):
     assert "9" in result["mid"]
     request = payload(conn, project / "state", "KR", datetime(2026, 10, 22, tzinfo=UTC), result, df)
     json.dumps(request, allow_nan=False)
+
+
+def test_reopened_split_after_missing_days_applied_once():
+    from trader.features.evaluation import policy_trial as t
+
+    first = day(0, 200)
+    suspended = day(1)
+    suspended["bars"] = {}
+    t.adjust(first, day(0, 200), suspended)
+    reopened = day(2, 41)
+    t.adjust(suspended, suspended, reopened, history={"2026-10-01": day(0, 40)})
+    assert reopened["bars"]["X"]["adjustment"] == 0.2
+    after = day(3, 42)
+    t.adjust(reopened, reopened, after)
+    assert "adjustment" not in after["bars"]["X"]
+
+
+def test_whole_session_gap_does_not_delay_virtual_entry(conn, project, settings, monkeypatch):
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    from trader.features.evaluation import policy_trial as t
+    from trader.kernel.ledger import db
+
+    prices = frame(30)
+    prices["date"] = prices.date.map(
+        dict(
+            zip(
+                sorted(prices.date.unique()),
+                pd.bdate_range(end="2026-10-21", periods=30),
+                strict=True,
+            )
+        )
+    )
+    prices = prices[prices.date != "2026-10-20"]
+    t.ml.pit_record(conn, market="KR", tickers=list("0123456789"), day=date(2026, 10, 21))
+    monkeypatch.setattr(t.ml, "load_all", lambda *a, **kw: prices)
+    monkeypatch.setattr(t.runner, "is_fake", lambda: False)
+    monkeypatch.setattr(t.policy_ai, "ask", lambda *a, **kw: pytest.fail("불완전 거래일 분석"))
+    settings.policy_trial.enabled = True
+    deps = SimpleNamespace(
+        settings=settings,
+        state=project / "state",
+        conn_factory=db.connect,
+        now=lambda: datetime(2026, 10, 21, 22, tzinfo=UTC),
+        ports={
+            "accounts": SimpleNamespace(
+                holiday_fn=lambda: lambda *_: False, market_client=lambda: None
+            )
+        },
+    )
+    assert "거래일" in t.body(deps, SimpleNamespace(market="KR"))["error"]
+    assert conn.execute("SELECT COUNT(*) FROM policy_days").fetchone()[0] == 0
+
+
+def test_killswitch_during_debate_can_only_reduce_risk(conn, project, settings, monkeypatch):
+    import json
+    from datetime import UTC, datetime
+
+    from trader.features.evaluation import policy_trial as t
+
+    df = frame()
+    snapshot = t.signals(df, df)[20]
+
+    def ask(phase, inputs):
+        if phase == "final":
+            monkeypatch.setattr(t.regime, "killswitch_reason", lambda *_: "위험")
+        return rank_response(inputs, phase)
+
+    result = t.record(
+        conn,
+        settings,
+        "KR",
+        snapshot,
+        df,
+        state=project / "state",
+        now=lambda: datetime(2026, 10, 21, 22, tzinfo=UTC),
+        ask=ask,
+    )
+    assert result["status"] == "ok"
+    assert json.loads(conn.execute("SELECT frame FROM policy_days").fetchone()[0])["blocked"]
+
+
+@pytest.mark.parametrize(("horizon", "days", "minimum"), [("short", 5, 20), ("mid", 20, 40)])
+def test_paired_intervals_require_maturity_and_two_blocks(horizon, days, minimum):
+    from trader.features.evaluation.policy_sim import compare
+
+    frames = [day(i, 100 + i) for i in range(days + minimum + 1)]
+    for d in frames:
+        d["bars"]["Y"] = dict(close=100, atr=3, change=0, tradable=True)
+        d[horizon] = ["Y", "X"]
+    few = compare(frames[:-1], "KR")["pairs"][horizon]["selection"]
+    assert few["n"] == minimum - 1 and few["ci_low"] is None
+    enough = compare(frames, "KR")["pairs"][horizon]["selection"]
+    assert enough["n"] == minimum and 0 < enough["ci_low"] <= enough["mean"] <= enough["ci_high"]
+
+
+def test_calendar_handles_holiday_and_prior_gap():
+    from trader.features.evaluation import policy_trial as t
+
+    days = t._sessions("US", date(2026, 11, 30), date(2026, 10, 1), lambda *_: False, set())
+    assert date(2026, 11, 26) not in days
+    assert days[0] == date(2026, 10, 2) and days[-1] == date(2026, 11, 30)

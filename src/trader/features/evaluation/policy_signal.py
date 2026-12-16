@@ -91,13 +91,13 @@ def signals(df: pd.DataFrame, eligible: pd.DataFrame) -> list[dict]:
     return out
 
 
-def repair_window(df, market, day, tickers, client_factory, *, now, cache):
+def repair_window(df, market, day, tickers, client_factory, *, now, cache, calendar=None):
     """전진 평가에서만 최근 21일 빈칸을 보완한다. 원본 피처와 확정된 입력은 바꾸지 않는다."""
     from trader.features.ingest import api as ingest
     from trader.kernel.config.market_hours import completed_candles
 
     # 당일 데이터 자체가 없으면 장 전 평가를 보류한다.
-    window = sorted({v.date() for v in df.date if v.date() <= day})[-21:]
+    window = (calendar or sorted({v.date() for v in df.date if v.date() <= day}))[-21:]
     if not window or window[-1] != day or len(window) < 21:
         return df, [], sorted(tickers)
     prices = {

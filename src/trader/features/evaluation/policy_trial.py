@@ -69,13 +69,33 @@ def complete(conn, market, frame, excluded):
     return bool(expected) and expected <= frame["bars"].keys()
 
 
-def adjust(prior, revised, today):
-    """직전 기록과 현재 수정주가의 같은 날 종가 비율을 보유 수량에 한 번 적용한다."""
-    for t, b in today["bars"].items():
-        old = prior["bars"].get(t)
-        new = revised["bars"].get(t)
-        if old and new and old["close"] != new["close"]:
-            b["adjustment"] = new["close"] / old["close"]
+def adjust(prior, revised, today, *, history=None):
+    """정지 중에는 마지막 유효 종가를 보존하고 복귀한 첫 봉에만 수정 배율을 반영한다."""
+    anchors = dict(prior.get("anchors", {}))
+    for ticker, b in prior["bars"].items():
+        anchors[ticker] = [prior["date"], b["close"]]
+    for ticker, b in today["bars"].items():
+        if ticker not in anchors:
+            continue
+        ref, old = anchors.pop(ticker)
+        base = revised if ref == prior["date"] else (history or {}).get(ref)
+        new = base["bars"].get(ticker) if base else None
+        if new and old != new["close"]:
+            b["adjustment"] = new["close"] / old
+    if anchors:
+        today["anchors"] = anchors
+
+
+def _sessions(market, day, first, holiday, known):
+    """장부를 이어갈 날짜와 신호에 필요한 직전 21거래일을 확인한다."""
+    dates = []
+    while len(dates) < 21 or day > first:
+        if market_hours.has_session(market, day) and (day in known or not holiday(market, day)):
+            dates.append(day)
+        if (not dates and day < first - timedelta(days=30)) or day < first - timedelta(days=90):
+            raise ValueError("시장 거래일 확인 실패")
+        day -= timedelta(days=1)
+    return sorted(dates)
 
 
 def previous(market, now, holiday):
@@ -97,7 +117,19 @@ def _load(conn, state, market, since, until, *, strict, excluded=(), forward=Non
     )
     if forward is not None:
         expected = _expected(conn, market, str(until), excluded)
-        df, patches, absent = repair_window(df, market, until, expected, **forward)
+        calendar = _sessions(market, until, since, forward["holiday"], {v.date() for v in df.date})
+        df, patches, absent = repair_window(
+            df,
+            market,
+            until,
+            expected,
+            client_factory=forward["client_factory"],
+            now=forward["now"],
+            cache=forward["cache"],
+            calendar=calendar,
+        )
+        if set(calendar) - {v.date() for v in df.date}:
+            return df, [], None
     members, info = ml.pit_apply(df, conn, ml.PitCfg(strict=strict))
     eligible = members.loc[~members.ticker.isin(excluded)]
     days = signals(df, eligible)
@@ -319,6 +351,10 @@ def record(conn, settings, market, frame, df, *, state, now, ask):
             )
             if changed.rowcount != 1:
                 raise RuntimeError("분석 선점 만료")
+            if status != "running" and (accounts.is_paused(conn) or regime.killswitch_reason(conn)):
+                conn.execute(
+                    "UPDATE policy_days SET frame=json_set(frame,'$.blocked',1) " + where, key
+                )
         if status != "running":
             _publish(conn, market, settings.risk, stamp, v)
 
@@ -393,7 +429,8 @@ def body(deps, job):
     now = deps.now()
     if not settings.policy_trial.enabled or runner.is_fake() or not _preopen(market, now):
         return {"skipped": "비활성·테스트 또는 장 시작 후"}
-    day = previous(market, now, deps.ports["accounts"].holiday_fn())
+    holiday = deps.ports["accounts"].holiday_fn()
+    day = previous(market, now, holiday)
     v = version(settings, market)
     excluded = regime.excluded_tickers(settings, market)
     with closing(deps.conn_factory()) as conn:
@@ -436,6 +473,7 @@ def body(deps, job):
             excluded=excluded,
             forward=dict(
                 now=now,
+                holiday=holiday,
                 cache=previous_frame.get("recovered", []),
                 client_factory=lambda: deps.ports["accounts"].market_client(),
             ),
@@ -453,8 +491,12 @@ def body(deps, job):
             revised = next((r for r in days if r["date"] == last), None)
             if revised is None:
                 return {"error": "직전 기록 수정주가 확인 실패"}
-            adjusted = next(r for r in days if r["date"] > last)
-            adjust(previous_frame, revised, adjusted)
+            history = {r["date"]: r for r in days}
+            previous_day = previous_frame
+            for current in days:
+                if current["date"] > last:
+                    adjust(previous_day, history[previous_day["date"]], current, history=history)
+                    previous_day = current
         with conn:
             for d in days[:-1]:
                 if last and last < d["date"]:
