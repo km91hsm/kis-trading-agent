@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import date
+
 import numpy as np
 import pandas as pd
 
@@ -81,8 +83,94 @@ def signals(df: pd.DataFrame, eligible: pd.DataFrame) -> list[dict]:
                 "date": day.date().isoformat(),
                 "short": top(short),
                 "mid": top(mid),
+                "liquid_count": int(liquid.iloc[i].sum()),
                 "bars": bars,
                 "breadth": float(breadth.iloc[i]) if pd.notna(breadth.iloc[i]) else None,
             }
         )
     return out
+
+
+def repair_window(df, market, day, tickers, client_factory, *, now, cache):
+    """전진 평가에서만 최근 21일 빈칸을 보완한다. 원본 피처와 확정된 입력은 바꾸지 않는다."""
+    from trader.features.ingest import api as ingest
+    from trader.kernel.config.market_hours import completed_candles
+
+    # 당일 데이터 자체가 없으면 장 전 평가를 보류한다.
+    window = sorted({v.date() for v in df.date if v.date() <= day})[-21:]
+    if not window or window[-1] != day or len(window) < 21:
+        return df, [], sorted(tickers)
+    prices = {
+        (r.ticker, r.date.date()): float(r.close)
+        for r in df.loc[df.date >= pd.Timestamp(window[0])].itertuples()
+        if pd.notna(r.close) and pd.notna(r.volume) and r.close > 0
+    }
+    gaps = {t: set(window) - {d for d in window if (t, d) in prices} for t in tickers}
+    extra = []
+
+    def fill(t, d, p, v, atr):
+        if d not in gaps[t] or p <= 0 or v < 0:
+            return
+        gaps[t].remove(d)
+        extra.append(dict(market=market, ticker=t, date=str(d), close=p, volume=v, atr_14=atr))
+
+    for r in cache:
+        t = r["ticker"]
+        if (
+            t in gaps
+            and r["anchor_close"] is not None
+            and prices.get((t, date.fromisoformat(r["anchor"]))) == r["anchor_close"]
+        ):
+            fill(t, date.fromisoformat(r["date"]), r["close"], r["volume"], r["atr_14"])
+    if any(gaps.values()) and (client := client_factory()) is not None:
+        exchanges = (
+            {r.symbol: r.exchange for r in ingest.load_universe().us} if market == "US" else {}
+        )
+        for t, missing in sorted(gaps.items()):
+            if not missing or (market == "US" and t not in exchanges):
+                continue
+            try:
+                raw = (
+                    client.get_daily_kr(t, days=42)
+                    if market == "KR"
+                    else client.get_daily_us(t, exchanges[t], days=42)
+                )
+                bars = completed_candles(market, [r for r in raw if r.date <= day], now)
+                if not bars or bars[-1].date != day:
+                    continue
+                # 수정주가 기준이 다르면 과거 종가를 현재 봉에 이어 붙이지 않는다.
+                if any(
+                    prices.get((t, b.date), float(b.close)) != float(b.close)
+                    for b in bars
+                    if b.date in window
+                ):
+                    continue
+                data = ingest.indicators.indicator_frame(ingest.indicators.to_frame(bars))
+                for b in bars:
+                    if b.date in missing:
+                        atr = data.at[b.date, "atr_14"]
+                        fill(
+                            t,
+                            b.date,
+                            float(b.close),
+                            int(b.volume),
+                            float(atr) if pd.notna(atr) else None,
+                        )
+            except Exception:
+                # 일부 종목 조회 실패 시 다른 종목의 평가를 계속한다.
+                continue
+    absent = sorted(t for t, missing in gaps.items() if missing)
+    if not extra:
+        return df, [], absent
+    patch = pd.DataFrame(extra)
+    patch["date"] = pd.to_datetime(patch.date)
+    # 결측으로 남은 원래 행만 대체한다. 임의로 거래량을 채우지 않는다.
+    keys = ["date", "ticker"]
+    original = df.set_index(keys)
+    patch = patch.set_index(keys)
+    merged = original.combine_first(patch).reset_index()
+    for r in extra:
+        t = r["ticker"]
+        anchor = next((d for d in reversed(window) if (t, d) in prices), day)
+        r.update(anchor=str(anchor), anchor_close=prices.get((t, anchor)))
+    return merged, extra, absent

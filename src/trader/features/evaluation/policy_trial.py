@@ -12,7 +12,7 @@ import numpy as np
 
 from trader.features.accounts import api as accounts
 from trader.features.evaluation import policy_ai
-from trader.features.evaluation.policy_signal import COLUMNS, signals
+from trader.features.evaluation.policy_signal import COLUMNS, repair_window, signals
 from trader.features.evaluation.policy_sim import compare
 from trader.features.ml import api as ml
 from trader.features.regime import api as regime
@@ -52,15 +52,20 @@ def version(settings, market):
     )
 
 
-def complete(conn, market, frame, excluded):
+def _expected(conn, market, day, excluded):
     """편입 구간이 당일을 포함하는 전체 종목의 가격 수집 여부를 검사한다."""
     expected = {
         r[0]
         for r in conn.execute(
             "SELECT ticker FROM universe_members WHERE market=? AND first_seen<=? AND last_seen>=?",
-            (market, frame["date"], frame["date"]),
+            (market, day, day),
         )
     } - set(excluded)
+    return expected
+
+
+def complete(conn, market, frame, excluded):
+    expected = _expected(conn, market, frame["date"], excluded)
     return bool(expected) and expected <= frame["bars"].keys()
 
 
@@ -82,7 +87,7 @@ def previous(market, now, holiday):
     raise ValueError("직전 거래일 확인 실패")
 
 
-def _load(conn, state, market, since, until, *, strict, excluded=()):
+def _load(conn, state, market, since, until, *, strict, excluded=(), forward=None):
     df = ml.load_all(
         state,
         market=market,
@@ -90,9 +95,14 @@ def _load(conn, state, market, since, until, *, strict, excluded=()):
         until=until,
         columns=COLUMNS,
     )
+    if forward is not None:
+        expected = _expected(conn, market, str(until), excluded)
+        df, patches, absent = repair_window(df, market, until, expected, **forward)
     members, info = ml.pit_apply(df, conn, ml.PitCfg(strict=strict))
     eligible = members.loc[~members.ticker.isin(excluded)]
     days = signals(df, eligible)
+    if forward is not None and days:
+        days[-1].update(recovered=patches, missing_history=absent)
     for d in days:
         if market == "KR":
             for b in d["bars"].values():
@@ -120,6 +130,7 @@ def history(conn, state, market, risk, *, since=None, until=None, excluded=()):
         for book in result["controls"]:
             book.pop("fills")
         return result | {
+            "no_liquidity_sample": sum(d["liquid_count"] == 0 for d in rows),
             "first": rows[0]["date"] if rows else None,
             "last": rows[-1]["date"] if rows else None,
         }
@@ -207,6 +218,8 @@ def _publish(conn, market, risk, stamp, v):
                 "date": day,
                 "status": status,
                 "breadth": frame.get("breadth"),
+                "recovered_bars": len(frame.get("recovered", [])),
+                "missing_history": len(frame.get("missing_history", [])),
                 "timings": stages.get("timings", {}),
                 "failure": stages.get("failure"),
                 **{phase: stages.get(phase, []) for phase in PHASES},
@@ -392,6 +405,26 @@ def body(deps, job):
         last = row[0] if row else None
         if last and last > str(day):
             return {"error": "거래일 역전"}
+
+        def ask(phase, inputs):
+            if deps.stop_event.is_set():
+                raise InterruptedError("실행 중단")
+            return policy_ai.ask(
+                conn, settings, phase, inputs, cancel=deps.stop_event, now=deps.now
+            )
+
+        previous_frame = json.loads(row[1]) if row else {}
+        if last == str(day):
+            return record(
+                conn,
+                settings,
+                market,
+                previous_frame,
+                None,
+                state=deps.state,
+                now=deps.now,
+                ask=ask,
+            )
         since = date.fromisoformat(last) if last else day
         df, days, pit = _load(
             conn,
@@ -401,6 +434,11 @@ def body(deps, job):
             day,
             strict=True,
             excluded=excluded,
+            forward=dict(
+                now=now,
+                cache=previous_frame.get("recovered", []),
+                client_factory=lambda: deps.ports["accounts"].market_client(),
+            ),
         )
         if (
             not days
@@ -409,12 +447,14 @@ def body(deps, job):
             or not complete(conn, market, days[-1], excluded)
         ):
             return {"error": "직전 거래일 완성 일봉 또는 유니버스 미확인"}
+        if not days[-1]["liquid_count"] and days[-1]["missing_history"]:
+            return {"error": "유동성 비교용 21거래일 일봉 부족"}
         if last and last < str(day):
             revised = next((r for r in days if r["date"] == last), None)
             if revised is None:
                 return {"error": "직전 기록 수정주가 확인 실패"}
             adjusted = next(r for r in days if r["date"] > last)
-            adjust(json.loads(row[1]), revised, adjusted)
+            adjust(previous_frame, revised, adjusted)
         with conn:
             for d in days[:-1]:
                 if last and last < d["date"]:
@@ -427,13 +467,6 @@ def body(deps, job):
         frame = days[-1]
         legacy(conn, settings, deps.state, market, frame, days)
         frame["blocked"] = bool(accounts.is_paused(conn) or regime.killswitch_reason(conn))
-
-        def ask(phase, inputs):
-            if deps.stop_event.is_set():
-                raise InterruptedError("실행 중단")
-            return policy_ai.ask(
-                conn, settings, phase, inputs, cancel=deps.stop_event, now=deps.now
-            )
 
         return record(conn, settings, market, frame, df, state=deps.state, now=deps.now, ask=ask)
 

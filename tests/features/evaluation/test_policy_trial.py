@@ -564,3 +564,162 @@ def test_stage_latency_from_real_agent_calls(conn):
     conn.commit()
     assert telemetry(conn, "KR", now)[0]["p50_s"] == 1.5
     assert telemetry(conn, "US", now) == []
+
+
+def test_gap_repair_reuses_only_missing_prices_without_future_data():
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    from trader.features.evaluation.policy_signal import repair_window, signals
+    from trader.kernel.broker.models import Candle
+
+    df = frame()
+    day = date(2026, 10, 21)
+    df = df[(df.date <= str(day)) & ~((df.date == "2026-10-07") & (df.ticker == "9"))]
+    calls = []
+
+    def fetch(ticker, days):
+        calls.append(ticker)
+        return [
+            Candle(
+                date=date(2026, 10, 1) + timedelta(days=i),
+                open=100,
+                high=400,
+                low=70,
+                close=100 + i * 10,
+                volume=1000,
+            )
+            for i in range(22)
+        ]
+
+    def run(cache):
+        return repair_window(
+            df,
+            "KR",
+            day,
+            set("0123456789"),
+            lambda: SimpleNamespace(get_daily_kr=fetch),
+            now=datetime(2026, 10, 21, 22, tzinfo=UTC),
+            cache=cache,
+        )
+
+    patched, rows, missing = run([])
+    assert not missing and len(rows) == 1 and len(df) == 209
+    assert calls == ["9"]
+    assert patched.date.max().date() == day
+    assert signals(patched, patched)[-1]["short"][0] == "9"
+    assert len(run(rows)[0]) == 210 and calls == ["9"]
+
+
+def test_unavailable_history_does_not_turn_into_a_zero_signal():
+    from datetime import UTC, datetime
+
+    from trader.features.evaluation.policy_signal import repair_window
+
+    df = frame(21)
+    df = df[(df.date != "2026-10-10") | (df.ticker == "0")]
+    _, rows, missing = repair_window(
+        df,
+        "US",
+        date(2026, 10, 21),
+        {"1", "2"},
+        lambda: None,
+        now=datetime(2026, 10, 22, 12, tzinfo=UTC),
+        cache=[],
+    )
+    assert missing == ["1", "2"] and not rows
+
+
+def test_policy_retry_does_not_reopen_frozen_window(conn, project, settings, monkeypatch):
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    from trader.features.evaluation import policy_trial as t
+    from trader.kernel.ledger import db
+
+    stamp = datetime(2026, 10, 21, 22, tzinfo=UTC)
+    df = frame()
+    d = t.signals(df, df)[20]
+    t.record(
+        conn,
+        settings,
+        "KR",
+        d,
+        df,
+        state=project / "state",
+        now=lambda: stamp,
+        ask=lambda phase, inputs: rank_response(inputs, phase),
+    )
+    settings.policy_trial.enabled = True
+    monkeypatch.setattr(t.runner, "is_fake", lambda: False)
+    monkeypatch.setattr(t.ml, "load_all", lambda *a, **kw: pytest.fail("중복 분석 전 시세 조회"))
+    deps = SimpleNamespace(
+        settings=settings,
+        state=project / "state",
+        conn_factory=db.connect,
+        now=lambda: stamp,
+        ports={"accounts": SimpleNamespace(holiday_fn=lambda: lambda *_: False)},
+    )
+    assert t.body(deps, SimpleNamespace(market="KR"))["skipped"]
+
+
+def test_us_gap_uses_registered_exchange_and_preserves_other_fields(monkeypatch):
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    from trader.features.evaluation.policy_signal import repair_window
+    from trader.features.ingest import api
+    from trader.kernel.broker.models import Candle
+
+    df = frame(21)
+    df["market"] = "US"
+    mask = (df.ticker == "1") & (df.date == "2026-10-20")
+    df.loc[mask, "volume"] = float("nan")
+    calls = []
+
+    def fetch(t, exchange, days):
+        calls.append((t, exchange))
+        return [
+            Candle(
+                date=date(2026, 10, 1) + timedelta(days=i),
+                open=100,
+                high=170,
+                low=80,
+                close=100 + i * 2,
+                volume=200,
+            )
+            for i in range(22)
+        ]
+
+    monkeypatch.setattr(
+        api,
+        "load_universe",
+        lambda: SimpleNamespace(us=[SimpleNamespace(symbol="1", exchange="NYS")]),
+    )
+    out, patches, missing = repair_window(
+        df,
+        "US",
+        date(2026, 10, 21),
+        {"1"},
+        lambda: SimpleNamespace(get_daily_us=fetch),
+        now=datetime(2026, 10, 22, 12, tzinfo=UTC),
+        cache=[],
+    )
+    assert not missing and len(patches) == 1 and calls == [("1", "NYS")]
+    row = out[(out.ticker == "1") & (out.date == "2026-10-20")].iloc[0]
+    assert row.roe == 0.1 and row.volume == 200 and row.close == 138
+
+
+def test_signal_window_can_send_missing_volume_outside_20_days(conn, project):
+    import json
+    from datetime import UTC, datetime
+
+    from trader.features.evaluation.policy_ai import payload
+    from trader.features.evaluation.policy_signal import signals
+
+    df = frame(21)
+    df.loc[(df.ticker == "9") & (df.date == "2026-10-01"), "volume"] = float("nan")
+    result = signals(df, df)[-1]
+    assert "9" in result["mid"]
+    request = payload(conn, project / "state", "KR", datetime(2026, 10, 22, tzinfo=UTC), result, df)
+    json.dumps(request, allow_nan=False)

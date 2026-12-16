@@ -401,7 +401,7 @@ test("가상 매매 정책과 AI 토론은 기간별로 분리하고 분석 실�
     controls: [], pairs: { short: pair, mid: pair },
     recent: [
       { date: "2026-11-04", status: "error", failure: "critique / TimeoutError", initial: [], final: [], critique: [] },
-      { date: "2026-11-03", status: "ok", initial: [pick], final: [pick], critique: [{...pick, objection: "거래대금 감소"}] },
+      { date: "2026-11-03", status: "ok", missing_history: 2, recovered_bars: 11, initial: [pick], final: [pick], critique: [{...pick, objection: "거래대금 감소"}] },
     ], stages: [{ stage: "initial", count: 5, failure_rate: .4, p50_s: 30, p95_s: 80 }] };
   await mount(routes({ "GET /api/analytics/shadow": { ...fixtureShadow(), trial } }), "analysis");
   const root = section("shadow")!;
@@ -410,6 +410,8 @@ test("가상 매매 정책과 AI 토론은 기간별로 분리하고 분석 실�
   }
   const select = root.querySelector<HTMLSelectElement>('select[aria-label="판단일"]')!;
   act(() => { select.value = "2026-11-03"; select.dispatchEvent(new Event("change", { bubbles: true })); });
+  expect(root.textContent).toContain("일봉 11건 보완");
+  expect(root.textContent).toContain("이력 부족 2종목");
   expect(root.textContent).toContain("거래대금 감소");
   expect(root.textContent).toContain("거래대금 반론 수용");
   act(() => Array.from(root.querySelectorAll("button")).find(b => b.textContent === "중기")!.click());

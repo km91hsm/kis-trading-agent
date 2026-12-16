@@ -24,7 +24,7 @@ type Pick = Candidate & {
   holding_days: number; target: Num; invalidation: string; response: string; gaps: string[];
 };
 type Day = {
-  date: string; status: string; failure: string | null; breadth: Num;
+  date: string; status: string; failure: string | null; breadth: Num; missing_history: number; recovered_bars: number;
   initial: Pick[]; final: Pick[]; critique: (Candidate & { objection: string })[];
 };
 type Stage = { stage: string; count: number; p50_s: Num; p95_s: Num; failure_rate: number };
@@ -117,7 +117,9 @@ function Reasons({ recent, horizon }: { recent: Day[]; horizon: Horizon }) {
         {recent.map(d => <option key={d.date}>{d.date}</option>)}
       </select>
     </div>
-    <p className="perf-note">최근 5거래일 하락 종목 비율 {fmtPct(day.breadth)}</p>
+    <p className="perf-note">최근 5거래일 하락 종목 비율 {fmtPct(day.breadth)}
+      {day.recovered_bars > 0 && <> · 일봉 {day.recovered_bars}건 보완</>}
+      {day.missing_history > 0 && <> · 이력 부족 {day.missing_history}종목</>}</p>
     {day.status === "error" ? <p role="status">분석 실패 · {day.failure} · AI 편입 제외</p>
       : day.status === "prices" ? <p>가격만 반영한 날입니다.</p> : !rows.length ? <p>선정된 후보가 없습니다.</p> : null}
     {rows.map(r => {

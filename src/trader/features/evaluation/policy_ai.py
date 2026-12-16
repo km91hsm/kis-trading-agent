@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import random
 import tempfile
 from datetime import UTC, datetime
@@ -92,10 +93,19 @@ def payload(conn, state, market, now, frame, df, stop_pct=0.15):
         )
         row = prices.iloc[-1]
         sources = {
-            "price": prices[["close", "volume"]].astype(float).values.tolist(),
+            "price": [
+                [float(c), float(v) if pd.notna(v) and math.isfinite(v) else None]
+                for c, v in prices[["close", "volume"]].itertuples(index=False, name=None)
+            ],
             "atr": frame["bars"][t]["atr"],
         }
-        sources.update({k: float(row[k]) for k in FACTS if k in row and pd.notna(row[k])})
+        sources.update(
+            {
+                k: float(row[k])
+                for k in FACTS
+                if k in row and pd.notna(row[k]) and math.isfinite(row[k])
+            }
+        )
         sources.update(_filings(state, market, t, day, now))
         for i, n in enumerate(ingest.recent(conn, market, asof=now, ticker=t, hours=96, limit=5)):
             sources[f"news{i}"] = {
