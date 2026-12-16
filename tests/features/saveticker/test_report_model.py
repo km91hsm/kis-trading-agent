@@ -200,7 +200,9 @@ def test_resume_only_missing_pages_after_cancel_and_reject_new_model_or_pdf(tmp_
     with pytest.raises(report_model.ReportAnalysisError) as err:
         report_model.analyze_pdf(path, checkpoint_dir=checkpoint, cancel=cancel)
     assert err.value.code == "cancelled" and len(first) == 2
-    persisted = "".join(p.read_text() for p in checkpoint.iterdir() if p.is_file())
+    persisted = "".join(
+        p.read_text(encoding="utf-8") for p in checkpoint.iterdir() if p.is_file()
+    )
     assert "Synthetic basis" not in persisted
     second = _fake_cli(monkeypatch)
     result = report_model.analyze_pdf(path, checkpoint_dir=checkpoint)

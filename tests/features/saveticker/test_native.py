@@ -605,7 +605,8 @@ def test_news_fallback_preserves_details_and_records_oversize_marker(tmp_path):
                 }
             )
         assert client.handle(message)["ok"]
-        item = json.loads((tmp_path / "data/latest/news_all.json").read_text())["items"][0]
+        payload = (tmp_path / "data/latest/news_all.json").read_text(encoding="utf-8")
+        item = json.loads(payload)["items"][0]
         assert (item["detail_status"], item["body"]) == (
             ("body_too_large", "") if oversized else ("ok", "앞\n" * 520 + body)
         )

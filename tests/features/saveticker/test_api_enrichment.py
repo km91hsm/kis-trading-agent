@@ -543,7 +543,8 @@ def test_news_oversize_receipt_retries_and_recovers_with_complete_body(tmp_path)
             details=[detail],
         )
         assert saved["ok"]
-        item = json.loads((tmp_path / "data/latest/news_all.json").read_text())["items"][0]
+        payload = (tmp_path / "data/latest/news_all.json").read_text(encoding="utf-8")
+        item = json.loads(payload)["items"][0]
         assert (item["detail_status"], item["body"]) == (
             ("body_too_large", "") if oversized else ("ok", "완전히 수신한 본문")
         )
