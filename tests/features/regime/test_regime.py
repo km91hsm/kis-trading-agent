@@ -1,5 +1,7 @@
 from datetime import date, timedelta
 
+import pytest
+
 from trader.features.regime import regime
 from trader.features.regime.settings import HedgeCfg
 
@@ -114,3 +116,34 @@ def test_flow_weak_is_optional_quant_signal(conn):
     # reapply(전략가 신호만 바꿈)는 저장된 수급 지표를 유지한다
     re = regime.reapply(conn, "KR", agent_risk_off=True, cfg=CFG, today=d)
     assert re["signals"]["flow_weak"] is True and regime.count_text(re) == "1/3+수급+전략가"
+
+
+@pytest.mark.parametrize(
+    ("cfg", "bad"),
+    [
+        (CFG, [100.0] * 19),
+        (HedgeCfg(ma_days=20, momentum_days=30), [100.0] * 30),
+        (CFG, [100.0] * 21 + [0] + [100.0] * 9),
+        (CFG, [100.0] * 30 + [float("nan")]),
+        (CFG, [100.0] * 30 + [float("inf")]),
+        (CFG, [100.0] * 30 + [None]),
+    ],
+)
+def test_incomplete_prices_cannot_advance_bear_exit_or_reapply(conn, cfg, bad):
+    d = date(2026, 10, 21)
+    regime.update(conn, "KR", closes=[100.0] * 40 + [65], cfg=cfg, today=d)
+    before = regime.update(conn, "KR", closes=[100.0] * 40, cfg=cfg, today=d + timedelta(days=1))
+    assert (before["state"], before["streak"]) == ("bear", 1)
+    today = d + timedelta(days=2)
+    result = regime.update(conn, "KR", closes=bad, cfg=cfg, today=today)
+    assert result.get("error")
+    saved = regime.load(conn, "KR")
+    for key in ("state", "streak", "asof", "signals", "updated_at"):
+        assert saved[key] == before[key]
+    assert regime.reapply(conn, "KR", cfg=cfg, agent_risk_off=False, today=today) is None
+
+
+def test_backtest_does_not_classify_incomplete_windows():
+    # 추세와 변동성이 약세처럼 보여도 20일선이 없으면 판정할 수 없다.
+    rows = [(date(2026, 1, i + 1), c) for i, c in enumerate([100.0] * 10 + [65.0])]
+    assert regime.backtest(rows, CFG) == []

@@ -11,7 +11,7 @@ from decimal import Decimal
 
 import pytest
 
-from tests.features.spot.conftest import make_account
+from tests.features.spot.conftest import make_account, seed_regime
 from tests.features.spot.helpers import ok_decision
 from trader.features.accounts import api as accounts_api
 from trader.features.accounts.settings import to_broker_account
@@ -51,6 +51,7 @@ def ectx(conn, project, settings):
         paused=accounts_api.is_paused,
         notifier=Sent(),
         now=lambda: T0,
+        ports={"regime": seed_regime(conn, settings, T0)},
     )
 
 

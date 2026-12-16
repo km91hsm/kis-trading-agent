@@ -308,3 +308,12 @@ def test_evaluation_nav_items():
     assert [n.id for n in FEATURE.nav] == [
         "performance-overview", "compare", "memory", "calibration", "shadow", "rl",
     ]
+
+
+def test_trial_comparison_is_additive_and_read_only(client, conn):
+    value = client.get("/api/analytics/shadow?market=US").json()
+    assert value["trial"]["days"] == 0 and not value["trial"]["enabled"]
+    assert len(value["trial"]["books"]) == 22
+    assert value["trial"]["recent"] == []
+    assert value["pairs"] and "stages" in value["trial"]
+    assert conn.execute("SELECT COUNT(*) FROM policy_days").fetchone()[0] == 0

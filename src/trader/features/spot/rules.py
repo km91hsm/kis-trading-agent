@@ -316,7 +316,9 @@ def evaluate(
             rejected.append(f"킬스위치(신규 매수 중단): {killswitch}")
         if trade_block:
             rejected.append(f"매매 제한 종목: {trade_block}")
-        if regime == "bear" and tilt <= 0:
+        if not is_scalp and not is_stop_loss and regime not in ("bull", "neutral", "bear"):
+            rejected.append("국면 확인 불가 — 일반 현물 매수 보류")
+        elif regime == "bear" and tilt <= 0:
             rejected.append("하락 국면(bear): 신규 매수·추가 매수 금지")
         elif regime == "bear":
             reasons.append(

@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from trader.kernel.config import CodexDebateSettings
 from trader.kernel.platform.codex_bin import child_env, find_codex
@@ -243,7 +243,7 @@ _PUBLIC_ERROR = re.compile(
     r"(?:Codex 비정상 종료\(exit=-?[0-9]{1,10}\)(?: · (?:"
     + "|".join(re.escape(reason) for reason, _ in _EXIT_REASONS)
     + r"))?|Codex 일일 호출 상한\([0-9]{1,5}\) 소진|Codex 최종 JSON 출력이 없습니다"
-    r"|Codex 사용률 조절 한도 도달|Codex 문서 연구 호출 실패"
+    r"|Codex 사용률 조절 한도 도달|Codex 문서 연구 호출 실패|Codex 정책 평가 호출 실패"
     r"|Codex 턴 side/round 불일치|Codex 토론 규칙 검증 실패"
     r"|Codex 실패: (?:TimeoutExpired|SessionCancelled|CodexNotFound|ValidationError|OSError"
     r"|FileNotFoundError|PermissionError|UnicodeDecodeError|JSONDecodeError))"
@@ -315,14 +315,15 @@ def execute_isolated(binary, schema_file, output, cfg, prompt, *, images=(), run
 
 
 def _reserve_call(
-    conn, settings, *, now, model, policy_hash, input_hash, prompt_hash, schema_hash, limits=None
+    conn, settings, *, now, model, policy_hash, input_hash, prompt_hash, schema_hash,
+    purpose: Literal["debate", "document", "policy"], limits=None,
 ):
     from trader.kernel.session import research_policy
 
     with conn:
         conn.execute("BEGIN IMMEDIATE")
         # 사용률은 이미 읽은 관측만 쓴다. 운영일 사용 횟수·화면 설정과 원장 선점은
-        # 같은 쓰기 잠금 안에서 처리해 토론과 문서가 마지막 한 칸을 공유한다.
+        # 같은 쓰기 잠금 안에서 처리해 토론·문서 분석·정책 평가가 마지막 한 칸을 공유한다.
         cap, _ = research_policy.call_cap(conn, settings)
         error = None
         if research_policy.calls_today(conn, now) >= cap:
@@ -333,8 +334,8 @@ def _reserve_call(
             error = "Codex 사용률 조절 한도 도달"
         cursor = conn.execute(
             "INSERT INTO research_calls(provider,model,policy_hash,input_hash,prompt_hash,"
-            "schema_hash,status,error,counts_toward_cap,created_at) "
-            "VALUES('codex',?,?,?,?,?,?,?,?,?)",
+            "schema_hash,status,error,counts_toward_cap,created_at,purpose) "
+            "VALUES('codex',?,?,?,?,?,?,?,?,?,?)",
             (
                 model,
                 policy_hash,
@@ -345,6 +346,7 @@ def _reserve_call(
                 error,
                 int(error is None),
                 now.astimezone(UTC).isoformat(),
+                purpose,
             ),
         )
     if error:
@@ -375,19 +377,22 @@ def document_call(
     prompt_hash,
     schema_hash,
     now: datetime | None = None,
+    purpose: Literal["document", "policy"] = "document",
 ):
-    """문서 연구 배치 한 번을 선점하고 종료 시 연구 호출 원장을 갱신한다."""
+    """문서 분석 또는 정책 평가 한 번을 선점하고 종료 시 연구 호출 원장을 갱신한다."""
     from trader.kernel.session import research_policy
 
+    if purpose not in ("document", "policy"):
+        raise ValueError("문서 분석 또는 정책 평가 용도만 지정할 수 있습니다")
     if os.environ.get("FAKE_CLAUDE") == "1":
         raise CodexError("FAKE_CLAUDE에서는 실제 Codex를 실행할 수 없습니다")
     if conn is None:
-        raise CodexError("Codex 문서 연구 호출을 기록할 원장이 없습니다")
+        raise CodexError("Codex 연구 호출을 기록할 원장이 없습니다")
     if not all(
         re.fullmatch(r"[0-9a-f]{64}", h)
         for h in (policy_hash, input_hash, prompt_hash, schema_hash)
     ):
-        raise ValueError("문서 연구 입력에는 SHA-256 해시가 필요합니다")
+        raise ValueError("연구 입력에는 SHA-256 해시가 필요합니다")
     observed_at = now or datetime.now(UTC)
     limits = None
     if research_policy.throttle_enabled(conn, settings)[0]:
@@ -402,6 +407,7 @@ def document_call(
         input_hash=input_hash,
         prompt_hash=prompt_hash,
         schema_hash=schema_hash,
+        purpose=purpose,
         limits=limits,
     )
     start = time.monotonic()
@@ -412,9 +418,9 @@ def document_call(
         if receipt.result_hash is not None and not re.fullmatch(
             r"[0-9a-f]{64}", receipt.result_hash
         ):
-            raise ValueError("문서 연구 결과에는 SHA-256 해시가 필요합니다")
+            raise ValueError("연구 결과에는 SHA-256 해시가 필요합니다")
     except BaseException:
-        error = "Codex 문서 연구 호출 실패"
+        error = "Codex 정책 평가 호출 실패" if purpose == "policy" else "Codex 문서 연구 호출 실패"
         raise
     finally:
         # 검증이 실패해도 실제 응답의 지문은 보존하고, 원문이나 잘못된 값은 배제한다.
@@ -477,6 +483,7 @@ def run_turn(
     call_id = _reserve_call(
         conn, settings, now=now, model=cfg.model, policy_hash=policy_hash,
         input_hash=input_hash, prompt_hash=prompt_hash, schema_hash=schema_hash,
+        purpose="debate",
     )
     start = time.monotonic()
     stage = "실행 준비"

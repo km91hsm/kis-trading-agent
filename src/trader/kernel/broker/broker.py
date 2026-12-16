@@ -287,6 +287,12 @@ class KisBroker:
                     _validate_paper_row(
                         r, "OVS_CCLD_US", ("odno", "pdno"), ("ft_ord_qty", "ft_ccld_qty")
                     )
+                    if r.get("sll_buy_dvsn_cd") not in ("01", "02"):
+                        raise KisApiError(
+                            "INCOMPLETE",
+                            "모의 주문 매매 구분 확인 불가 (sll_buy_dvsn_cd)",
+                            tr_id("OVS_CCLD_US", "paper"),
+                        )
                 key = (
                     str(r.get("odno") or ""),
                     str(r.get("pdno") or ""),

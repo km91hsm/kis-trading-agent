@@ -282,7 +282,7 @@ def _accounts_fp(deps: Any) -> str:
 
 def _positions_fp(deps: Any) -> str:
     """잔고 지문: 행 수·최대 id + 최근 사흘(가장 늦은 날짜 기준) 보유·NAV·현금 값 해시.
-    관측 시각(created_at)은 넣지 않는다."""
+    잔고 재확인은 손익의 체결 확정 기준도 바꾸므로 NAV 관측 시각까지 반영한다."""
     with closing(deps.conn_factory()) as conn:
         head = conn.execute(
             "SELECT COUNT(*), COALESCE(MAX(id), 0) FROM positions_snapshot"
@@ -293,7 +293,8 @@ def _positions_fp(deps: Any) -> str:
             "(SELECT date(MAX(date), '-3 day') FROM positions_snapshot) ORDER BY id"
         ).fetchall()
         nav = conn.execute(
-            "SELECT account_id, date, market, nav, cash FROM account_nav WHERE date >= "
+            "SELECT account_id, date, market, nav, cash, cash_available, created_at, "
+            "account_registered_at FROM account_nav WHERE date >= "
             "(SELECT date(MAX(date), '-3 day') FROM account_nav) ORDER BY id"
         ).fetchall()
     return f"{head[0]}:{head[1]}|{_digest(pos)}|{_digest(nav)}"

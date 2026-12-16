@@ -8,7 +8,7 @@ from __future__ import annotations
 from decimal import Decimal
 
 from tests.features.accounts.conftest import make_account
-from tests.features.spot.conftest import PRICE, T0, D
+from tests.features.spot.conftest import PRICE, T0, D, seed_regime
 from tests.features.spot.helpers import ok_decision
 from trader.features.accounts.ports import AccountsPortImpl
 from trader.features.accounts.settings import to_broker_account
@@ -56,7 +56,10 @@ class RegressionPort(AccountsPortImpl):
 
 def run(settings, conn, accounts_port) -> dict:
     """현재 TRADER_HOME 의 원장·state 를 써서 시나리오를 돌린다(네트워크 없음)."""
-    ectx = executor.exec_ctx_from(settings, conn, accounts_port, None, lambda: T0, None)
+    ectx = executor.exec_ctx_from(
+        settings, conn, accounts_port, None, lambda: T0, None,
+        ports={"regime": seed_regime(conn, settings)},
+    )
     out: dict = {}
     for name, dec in (
         ("buy", ok_decision()),

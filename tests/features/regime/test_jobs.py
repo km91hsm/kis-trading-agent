@@ -20,7 +20,7 @@ import pytest
 
 from tests.features.accounts.conftest import make_account
 from tests.kernel.daemon.conftest import FakeAccountsPort
-from trader.features.regime import blackout, inputs, jobs, regime
+from trader.features.regime import blackout, inputs, jobs, policy, regime
 from trader.features.regime import market_view as mv
 from trader.features.regime.feature import FEATURE
 from trader.features.regime.settings import BlackoutCfg, HedgeCfg
@@ -41,7 +41,7 @@ BEAR = [100] * 30 + [95, 90, 85, 80, 75, 70]
 
 
 def _candles(closes):
-    d0 = date(2026, 9, 1)
+    d0 = NOW.date() - timedelta(days=len(closes))
     return [
         Candle(date=d0 + timedelta(days=i), open=c, high=c, low=c, close=Decimal(str(c)), volume=1)
         for i, c in enumerate(closes)
@@ -381,3 +381,71 @@ def test_jobs_build_registers_regime_and_ksd_ids(project, settings):
     assert set(built(us_only, ["US"])) == {"us_regime"}
     off = settings.model_copy(update={"hedge": HedgeCfg(enabled=False)})
     assert "kr_regime" not in built(off)
+
+
+
+@pytest.mark.parametrize("fault", ["empty", "short", "exception"])
+def test_failed_same_day_refresh_holds_buys_until_valid_recovery(project, settings, conn, fault):
+    deps = _hedge_deps(project, settings, closes=[100] * 36)
+    hedge = CFG.model_copy(update={"agent_signal": True})
+    deps = replace(deps, settings=settings.model_copy(update={"hedge": hedge}))
+
+    def effective():
+        return policy.context(conn, "KR", NOW, deps.settings)["effective"]
+
+    before = jobs.regime_update(deps, "KR")
+    assert before["state"] == "bull" and effective()["entry"] == "standard"
+    mc = _mc(deps)
+    if fault == "exception":
+        mc.fail = {"get_daily_kr"}
+    else:
+        mc.candles = {"069500": _candles([] if fault == "empty" else [100] * 19)}
+    assert "error" in jobs.regime_update(deps, "KR")
+    assert "skipped" in jobs.apply_view(deps, "KR")
+    assert effective()["entry"] == "unknown" and "보류" in effective()["reason"]
+    assert regime.load(conn, "KR")["updated_at"] == before["updated_at"]
+    mc.fail = set()
+    mc.candles = {"069500": _candles([101] * 36)}
+    assert jobs.regime_update(deps, "KR")["signals"]["close"] == 101
+    assert effective()["entry"] == "standard"
+
+
+def test_long_ma_fetches_enough_completed_history(project, settings, conn):
+    deps = _with(_hedge_deps(project, settings, closes=[]), ma_days=300)
+    _mc(deps).candles["069500"] = [
+        Candle(date=NOW.date() - timedelta(days=i), open=100, high=100, low=100, close=100,
+               volume=int(i > 0))
+        for i in range(300, -1, -1)
+    ]
+    assert jobs.regime_update(deps, "KR")["signals"]["ma"] == 100
+
+
+@pytest.mark.parametrize(
+    ("market", "asof", "latest", "valid"),
+    [
+        ("US", "2026-11-27T12:59:00-05:00", "2026-11-25", True),  # 추수감사절 뒤 조기 마감 전
+        ("US", "2026-11-27T13:01:00-05:00", "2026-11-25", False),
+        ("US", "2026-11-30T08:25:00-05:00", "2026-11-27", True),
+        ("US", "2026-11-30T08:25:00-05:00", "2026-11-25", False),
+        ("KR", "2026-10-12T07:25:00+09:00", "2026-10-08", True),  # 직전 금요일 휴장
+        ("KR", "2026-10-12T07:25:00+09:00", "2026-10-07", False),
+    ],
+)
+def test_refresh_requires_latest_completed_session(
+    project, settings, conn, market, asof, latest, valid
+):
+    now = datetime.fromisoformat(asof)
+    deps = replace(_hedge_deps(project, settings, closes=[]), now=lambda: now)
+    deps.ports["accounts"].holiday_fn = lambda: lambda m, d: d == date(2026, 10, 9)
+    symbol = CFG.index_proxy[market].symbol
+    _mc(deps).candles[symbol] = [
+        Candle(date=date.fromisoformat(latest) - timedelta(days=i),
+               open=100, high=100, low=100, close=100, volume=1)
+        for i in range(20, -1, -1)
+    ]
+    result = jobs.regime_update(deps, market)
+    if valid:
+        assert result["state"] == "bull"
+    else:
+        assert "error" in result
+        assert not regime.load(conn, market).get("asof")

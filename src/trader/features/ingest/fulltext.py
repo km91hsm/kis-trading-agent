@@ -62,7 +62,7 @@ def sync_news(conn, *, since, now, capture_root):
     """원장에 들어온 시장 기사와 세이브티커 본문 개정을 중단 지점부터 복구한다."""
     key = "ingest.fulltext_cursor"
     saved = control.get_flag(conn, key) or {}
-    if saved.get("version") != 1 or saved.get("since") != since.isoformat():
+    if saved.get("version") not in (1, 2) or saved.get("since") != since.isoformat():
         saved = {}
     start = int(saved.get("ledger") or 0)
     rows = conn.execute(
@@ -81,7 +81,10 @@ def sync_news(conn, *, since, now, capture_root):
         for market, articles in markets.items():
             observe_collected(articles, market=market, since=since, asof=now, conn=conn)
         start = rows[-1]["id"]
-    after = int(saved.get("capture") or 0) if str(capture_root) == saved.get("root") else 0
+    # v1 수집기는 정리한 개정 번호를 재사용했다. 원장 진행도는 유지하고 보관 중인
+    # 수집분만 동의 시점부터 한 번 재확인한다. 동일 판본의 분석은 재실행하지 않는다.
+    resume = saved.get("version") == 2 and str(capture_root) == saved.get("root")
+    after = int(saved.get("capture") or 0) if resume else 0
     raw = (
         article_revisions(capture_root, since=since, asof=now, after=after) if capture_root else []
     )
@@ -120,7 +123,7 @@ def sync_news(conn, *, since, now, capture_root):
         conn,
         key,
         {
-            "version": 1,
+            "version": 2,
             "since": since.isoformat(),
             "ledger": start,
             "root": str(capture_root),

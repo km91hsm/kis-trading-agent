@@ -20,7 +20,13 @@ from trader.kernel.config import CodexDebateSettings
 from trader.kernel.platform.codex_bin import CodexNotFound
 from trader.kernel.session import codex
 from trader.kernel.session.runner import SessionCancelled
-from trader.kernel.session.source_evidence import confirmed_tickers, continuous_quote, quantities
+from trader.kernel.session.source_evidence import (
+    confirmed_tickers,
+    continuous_quote,
+    quantities,
+    source_passages,
+    split_source,
+)
 
 _MODEL = "gpt-6.2-sol"
 _BATCH_ARTICLES = 8
@@ -86,22 +92,6 @@ class _Part:
     payload: dict
 
 
-def _split(body, limit):
-    start = 0
-    while start < len(body):
-        end = min(start + limit, len(body))
-        if end < len(body):
-            # 문단·단어 경계가 있으면 그곳에서 나누고 공백도 한쪽 조각에 남긴다.
-            lower = start + limit // 2
-            boundary = body.rfind("\n", lower, end)
-            if boundary < 0:
-                boundary = body.rfind(" ", lower, end)
-            if boundary >= lower:
-                end = boundary + 1
-        yield body[start:end]
-        start = end
-
-
 def _batches(parts):
     batch, chars = [], 0
     for part in parts:
@@ -134,15 +124,13 @@ def _parts(items):
             continue
         isolated = item.get("isolated_retry", False)
         limit = min(_BATCH_CHARS, _RETRY_PART_CHARS) if isolated else _BATCH_CHARS
-        chunks = list(_split(body, limit))
+        chunks = list(split_source(body, limit))
         for i, chunk in enumerate(chunks, 1):
             key = f"a{n}p{i}"
             payload = {"key": key, "part": i, "parts": len(chunks), "title": title}
             if isolated:
                 # JSON 키 정렬 후에도 본문 순서를 보존한다. 인용은 이 구간 안에서만 해석한다.
-                payload["passages"] = {
-                    f"{key}-{j:04d}": span for j, span in enumerate(_split(chunk, 240), 1)
-                }
+                payload["passages"] = source_passages(chunk, key)
             else:
                 payload["body"] = chunk
             parts.append(_Part(article_id, chunk, payload))

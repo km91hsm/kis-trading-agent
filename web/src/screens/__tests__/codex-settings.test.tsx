@@ -90,6 +90,31 @@ test.each([["ok", "성공"], ["error", "실패"]])("shows latest completed Codex
   await flush();
   expect(container.textContent).toContain(`최근 완료된 Codex 토론 호출 ${label}`);
   expect(container.textContent).toContain("10:05");
-  expect(container.textContent).toContain("최근 Codex 오류");
+  expect(container.textContent).toContain("최근 Codex 토론 오류");
   expect(container.textContent).toContain("Codex 비정상 종료(exit=1)");
+});
+
+test("토론 이력이 없어도 정책과 문서의 공용 사용량을 용도별로 표시한다", async () => {
+  ff = installFakeFetch({
+    "GET /api/settings/codex-debate": {
+      ...settings(true), last_call: null,
+      usage: { ...settings().usage, calls: 3, errors: 2, daily_call_cap: 8, by_purpose: {
+        debate: { calls: 0, errors: 0, blocked: 0 },
+        document: { calls: 1, errors: 0, blocked: 1 },
+        policy: { calls: 2, errors: 1, blocked: 0 },
+        unknown: { calls: 0, errors: 0, blocked: 0 },
+      } },
+    },
+  });
+  const { container } = render(<CodexDebate />);
+  await flush();
+  expect(container.textContent).toContain("완료된 Codex 토론 호출이 없습니다");
+  expect(container.textContent).toContain("3 / 8회");
+  const rows = Array.from(container.querySelectorAll("tbody tr"), r => Array.from(r.querySelectorAll("td"), c => c.textContent));
+  expect(rows).toEqual([
+    ["분석 토론", "0", "0", "0"],
+    ["문서 분석", "1", "0", "1"],
+    ["가상 정책 평가", "2", "1", "0"],
+  ]);
+  expect(container.textContent).toContain("호출 전 차단");
 });

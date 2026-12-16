@@ -77,20 +77,14 @@ def run_fake_ticker(
     for role in ANALYST_ROLES:
         write(f"10_analyst_{role}", fake_report(ticker, asof, role), f"analyst-{role}")
     stages = list_checkpoints(rd)
-    has_debate = any(s.startswith("20_debate_") for s in stages)
-    skipped = False
-    if not has_debate and "25_research_summary" not in stages:
-        # 오케스트레이터 프롬프트와 같은 순서: 토론 전에 summarize — 합의면 토론 생략
-        r = tools.checkpoint_summarize(ctx, ticker=ticker, market=market, date=d)
-        if r["ok"]:
-            skipped = True
-            written.append("25_research_summary")
-        elif not r.get("debate_required"):
-            raise tools.ToolError(r["error"])
-    elif not has_debate:
-        skipped = True  # 이미 생략 요약이 있다
+    has_debate = any(
+        s.startswith((RESEARCH.turn_prefix, RESEARCH.cross_turn_prefix)) for s in stages
+    )
+    skipped = not has_debate and (
+        RESEARCH.summary_stage in stages
+        or tools.checkpoint_list(ctx, ticker=ticker, market=market, date=d).get("can_skip_debate")
+    )
     if not skipped:
-        before = len(written)
         # 판 목록은 고정 정책(FAKE 는 `configured()` 가 켜짐이면 두 판)에서 — Codex 칸도 FAKE 턴으로
         # 채우고 실제 Codex 는 부르지 않는다(FAKE 정책은 enabled=False)
         policy = research_policy.get(ctx.conn, ctx.settings, rd, RESEARCH)
@@ -102,16 +96,14 @@ def run_fake_ticker(
                         fake_turn(side, n),
                         f"researcher-{side}",
                     )
-        debate_changed = len(written) > before
-        # 토론 턴을 새로 썼으면 요약도 다시 만든다 (오케스트레이터 프롬프트와 같은 규칙)
-        if debate_changed or "25_research_summary" not in list_checkpoints(rd):
-            r = tools.checkpoint_summarize(ctx, ticker=ticker, market=market, date=d)
-            if not r["ok"]:
-                raise tools.ToolError(r["error"])
-            written.append("25_research_summary")
+    # 턴을 저장하면 이전 요약은 무효화된다. 토론·합의 판정 후 한 번만 요약한다.
+    if RESEARCH.summary_stage not in list_checkpoints(rd):
+        r = tools.checkpoint_summarize(ctx, ticker=ticker, market=market, date=d)
+        if not r["ok"]:
+            raise tools.ToolError(r["error"])
+        written.append(RESEARCH.summary_stage)
     if trigger is not None:
-        n = 1 + sum(1 for s in list_checkpoints(rd) if s.startswith("31_decision_r"))
-        stage = f"31_decision_r{n}"
+        stage = tools.next_resume_stage(rd)
         r = tools.submit_decision(
             ctx,
             ticker=ticker,

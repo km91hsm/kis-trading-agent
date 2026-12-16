@@ -86,12 +86,14 @@ def test_rl_train_insufficient_data_is_silent(project, settings, monkeypatch):
     assert deps.notifier.msgs == []
 
 
-def test_rl_job_registered(project):
+def test_rl_job_registered(project, settings):
     schedule = load("schedule", build_registry(discover()), path=project / "config" / "x.yaml")
     ctx = SimpleNamespace(gates={"market": lambda job: None})
     got = {
         j.id: j
-        for j in build([FEATURE], schedule=schedule, settings=None, markets=["KR", "US"], ctx=ctx)
+        for j in build(
+            [FEATURE], schedule=schedule, settings=settings, markets=["KR", "US"], ctx=ctx
+        )
     }
     assert got["rl_train"].cron == {"hour": 10, "minute": 30, "day_of_week": "sat"}
     assert jobs.RL_TRAIN in FEATURE.jobs and qj.misfire_grace_for(jobs.RL_TRAIN) is not None

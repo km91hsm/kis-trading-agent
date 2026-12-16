@@ -22,7 +22,7 @@ def test_spot_owns_its_migrations_and_session_retry_guards():
         "spot",
     ]  # accounts 와 같은 기능 이름 규약
     assert [k.retry_guard for k in FEATURE.session_kinds] == [True, False]  # analyze 만 차단
-    assert [m.version for m in all_migrations([FEATURE])][-1] == 23
+    assert [m.version for m in all_migrations([FEATURE])][-1] == 25
 
 
 def test_spot_declares_scan_analyze_job_queue_kinds_and_schedule():

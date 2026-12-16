@@ -240,3 +240,39 @@ def rl_demote(
         raise typer.Exit(code=1)
     m = ml_api.registry_demote("rl_sizer", version, reason=reason)
     typer.echo(f"승격 해제: rl_sizer {m['version']} ({reason})")
+
+
+@evaluation_app.command("policy-backtest")
+@config_errors
+def policy_backtest(
+    market: str = typer.Option(..., "--market"),
+    since: str | None = typer.Option(None, "--since"),
+    until: str | None = typer.Option(None, "--until"),
+) -> None:
+    """가상 정책 정량 비교군의 생존 편향 가능 구간과 편입 기록 구간을 별도 재생한다."""
+    from trader.features.evaluation import policy_trial
+    from trader.features.regime import api as regime
+
+    if market not in ("KR", "US"):
+        raise typer.BadParameter("시장은 KR 또는 US")
+    try:
+        start = date.fromisoformat(since) if since else None
+        end = date.fromisoformat(until) if until else None
+    except ValueError as exc:
+        raise typer.BadParameter("날짜는 YYYY-MM-DD") from exc
+    if start and end and start > end:
+        raise typer.BadParameter("시작일이 종료일보다 늦습니다")
+    b = boot(conn=True, settings=True)
+    try:
+        result = policy_trial.history(
+            b.conn,
+            paths.state_dir(),
+            market,
+            b.settings.risk,
+            since=start,
+            until=end,
+            excluded=regime.excluded_tickers(b.settings, market),
+        )
+    finally:
+        b.conn.close()
+    typer.echo(json.dumps(result, ensure_ascii=False))

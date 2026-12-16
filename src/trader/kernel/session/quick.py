@@ -25,6 +25,7 @@ from typing import Any
 
 from pydantic import BaseModel, ValidationError
 
+from trader.kernel.config import Market
 from trader.kernel.platform import claude_bin as claude_bin_mod
 from trader.kernel.registry.types import AgentDef
 from trader.kernel.session import agents, calls, usage
@@ -112,6 +113,7 @@ def ask_json(
     schema: type[BaseModel],
     cap: int,
     timeout_s: float,
+    market: Market | None = None,
     runner: Callable[..., subprocess.CompletedProcess] | None = None,
     claude_bin: Path | None = None,
     now: Callable[[], datetime] = _utcnow,
@@ -120,7 +122,7 @@ def ask_json(
 ) -> BaseModel | None:
     """에이전트 md 본문(+정본 스키마)을 시스템 프롬프트로, payload JSON 을 stdin 으로 넘겨 schema 로
     검증한 결과를 돌려준다. None = 판정 없음(상한·실패). FAKE_CLAUDE=1 이면 `fake()` 응답(없으면
-    None)."""
+    None). 시장은 호출자가 지정한 경우만 기록하며 하루 상한은 두 시장이 공유한다."""
     if runner_mod.is_fake():
         return schema.model_validate(fake()) if fake is not None else None
     call_agent = agent.name.replace("-", "_")
@@ -134,7 +136,7 @@ def ask_json(
     session_id = str(uuid.uuid4())
     call_id = calls.start_call(
         conn, None, agent=call_agent, model=model, ticker=str(payload.get("ticker") or ""),
-        market=None, session_id=session_id, now=started,
+        market=market, session_id=session_id, now=started,
     )  # fmt: skip
     if call_id is None:  # cap 없이 시작하면 항상 행이 생긴다(-O 에서도 검사)
         raise RuntimeError("agent_calls 행을 만들지 못했습니다")

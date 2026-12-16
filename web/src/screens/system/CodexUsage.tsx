@@ -5,6 +5,7 @@ import { errorText, patchJson } from "../../lib/api";
 import { fmtInt, fmtTime } from "../../lib/format";
 import type { Resource } from "../../lib/hooks";
 import { codexLimitReason, codexUsageChip, resetsIn, type CodexThrottle, type CodexUsageResp } from "../../lib/usage";
+import { CodexCallBreakdown } from "./CodexCallBreakdown";
 import { CapEditor } from "./CapEditor";
 import { body } from "../performance/ResourceView";
 
@@ -79,10 +80,11 @@ export function CodexUsage({ resource, now }: { resource: Resource<CodexUsageRes
         {limits.observed_at ? <p className="perf-note">관측 {fmtTime(limits.observed_at)} · 구독 조회 결과는 최대 1분간 재사용합니다.</p> : null}
         <h4 className="perf-sub">오늘 프로그램 기록</h4>
         <Stats cols={3} items={[
-          { label: "Codex 호출 / 일일 상한", value: `${usage.calls} / ${usage.daily_call_cap}회`, sub: `오류 ${usage.errors}회 · 소요 ${Math.round(usage.duration_ms / 1000)}초` },
+          { label: "Codex 호출 / 일일 상한", value: `${usage.calls} / ${usage.daily_call_cap}회`, sub: `오류·차단 ${usage.errors}회 · 소요 ${Math.round(usage.duration_ms / 1000)}초` },
           { label: "입력 / 출력 토큰", value: `${usage.input_tokens === null ? "미제공" : fmtInt(usage.input_tokens)} / ${usage.output_tokens === null ? "미제공" : fmtInt(usage.output_tokens)}` },
           { label: "비용", value: usage.cost_usd === null ? "미제공" : `$${usage.cost_usd.toFixed(2)}` },
         ]} />
+        <CodexCallBreakdown counts={usage.by_purpose} />
         <CapEditor
           label="Codex 하루 호출 제한"
           value={usage.daily_call_cap}
@@ -93,7 +95,7 @@ export function CodexUsage({ resource, now }: { resource: Resource<CodexUsageRes
           unit="회"
           onSave={async (cap) => { await patchJson("/settings/codex-call-cap", { cap }); resource.reload(); }}
         />
-        <p className="perf-note">프로그램 기록은 오늘 이 프로그램에서 실행한 호출만 집계합니다. 구독 전체 사용률과 범위가 다릅니다.</p>
+        <p className="perf-note">프로그램 기록은 오늘 이 프로그램에서 요청한 건만 집계합니다. 구독 전체 사용률과 범위가 다릅니다.</p>
       </>;
     })}
   </section>;

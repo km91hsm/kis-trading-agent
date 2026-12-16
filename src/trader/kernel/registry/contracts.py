@@ -23,7 +23,7 @@ from trader.kernel.ledger.migrations import KERNEL, WEB, Migration
 from trader.kernel.ledger.migrations import check as check_migrations
 from trader.kernel.ops.types import RESERVED_AREA_KEYS
 from trader.kernel.registry.types import Feature
-from trader.kernel.session.migrations import RESEARCH, RESEARCH_FAILOVER, SESSION
+from trader.kernel.session.migrations import RESEARCH, RESEARCH_FAILOVER, RESEARCH_PURPOSE, SESSION
 
 # 다른 기능에서 import 할 수 있는 유일한 공개면.
 GATE_NAMES = ("market", "monitor", "session")
@@ -44,6 +44,7 @@ KERNEL_MODULES: list[Migration] = [
     WEB,
     RESEARCH,
     RESEARCH_FAILOVER,
+    RESEARCH_PURPOSE,
 ]
 
 

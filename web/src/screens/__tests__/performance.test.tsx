@@ -389,3 +389,31 @@ describe("성과 화면", () => {
     expect(section("shadow")!.textContent).toContain("표본 부족(n < 20)");
   });
 });
+
+test("가상 매매 정책과 AI 토론은 기간별로 분리하고 분석 실패를 관망으로 세지 않는다", async () => {
+  const stat = { n: 3, mean: 0.012, ci_low: null, ci_high: null };
+  const pair = { selection: stat, debate: stat, abstention: { ...stat, avoided: .02, missed: .04 }, market: {}, missing: 1 };
+  const pick = { ticker: "SYN", rank: 1, action: "HOLD", horizon: "short", target: null,
+    holding_days: 4, gaps: ["실적 미제공"], reason: "재료 소진", catalyst: "신제품",
+    risk: "저유동성", response: "거래대금 반론 수용", evidence: ["price"], invalidation: "실적 하락" };
+  const trial = { enabled: true, days: 11, cost_bp: 30,
+    books: ["A1", "short-half-5-force", "mid-flat-10-pass"].map(id => ({ id, trades: 1, return_pct: .03, fills: [] })),
+    controls: [], pairs: { short: pair, mid: pair },
+    recent: [
+      { date: "2026-11-04", status: "error", failure: "critique / TimeoutError", initial: [], final: [], critique: [] },
+      { date: "2026-11-03", status: "ok", initial: [pick], final: [pick], critique: [{...pick, objection: "거래대금 감소"}] },
+    ], stages: [{ stage: "initial", count: 5, failure_rate: .4, p50_s: 30, p95_s: 80 }] };
+  await mount(routes({ "GET /api/analytics/shadow": { ...fixtureShadow(), trial } }), "analysis");
+  const root = section("shadow")!;
+  for (const label of ["가상 매매정책", "위험 시 절반", "조건부 편입", "분석 실패", "표본 부족", "40.00%"]) {
+    expect(root.textContent).toContain(label);
+  }
+  const select = root.querySelector<HTMLSelectElement>('select[aria-label="판단일"]')!;
+  act(() => { select.value = "2026-11-03"; select.dispatchEvent(new Event("change", { bubbles: true })); });
+  expect(root.textContent).toContain("거래대금 감소");
+  expect(root.textContent).toContain("거래대금 반론 수용");
+  act(() => Array.from(root.querySelectorAll("button")).find(b => b.textContent === "중기")!.click());
+  expect(root.textContent).not.toContain("거래대금 반론 수용");
+  expect(root.textContent).toContain("시장 무관");
+  expect(callsTo("/analytics/shadow")).toHaveLength(1);
+});

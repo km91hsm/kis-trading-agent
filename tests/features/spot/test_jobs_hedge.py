@@ -37,7 +37,7 @@ JOB = SimpleNamespace(market="KR")
 
 
 def _candles(closes):
-    d0 = date(2026, 9, 1)
+    d0 = NOW.date() - timedelta(days=len(closes))
     return [
         Candle(date=d0 + timedelta(days=i), open=c, high=c, low=c, close=Decimal(str(c)), volume=1)
         for i, c in enumerate(closes)

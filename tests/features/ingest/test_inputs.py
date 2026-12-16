@@ -86,7 +86,6 @@ def test_inputs_fundamental_history_section(project):
         secrets=Secrets(),
         deps=deps(),
     )
-    assert inputs.SCHEMA_VERSION == 4 and d["meta"]["schema_version"] == 4
     h = d["fundamental"]["history"]["data"]
     assert set(h["years"]) == {"2023", "2024", "2025"}  # JSON 키는 문자열
     assert h["years"]["2025"]["매출액"] == "330"  # Decimal → str

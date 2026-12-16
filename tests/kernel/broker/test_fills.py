@@ -139,9 +139,14 @@ def test_us_fills_fail_if_final_page_is_missing(paper_client, respx_mock):
         ("ft_ccld_qty", "-3"),
         ("ft_ccld_qty", "0.5"),
         ("ft_ord_qty", ""),
+        ("sll_buy_dvsn_cd", None),
+        ("sll_buy_dvsn_cd", ""),
+        ("sll_buy_dvsn_cd", "00"),
+        ("sll_buy_dvsn_cd", " 01 "),
+        ("sll_buy_dvsn_cd", 2),
     ],
 )
-def test_paper_us_order_requires_identity_and_quantities(
+def test_paper_us_order_requires_identity_quantities_and_side(
     paper_client, respx_mock, method, field, value
 ):
     from trader.kernel.broker.errors import KisApiError

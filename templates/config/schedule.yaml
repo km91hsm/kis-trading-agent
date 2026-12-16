@@ -57,3 +57,8 @@ market_activity:
 
 saveticker_reports:
   interval_s: 300  # 미처리 PDF 한 건 점검 주기(초)
+
+# 일일 피처 갱신 뒤, 해당 시장 개장 전의 독립 가상 평가
+policy_trial:
+  kr: ["06:55", "07:50"]
+  us: [{time: "07:55", tz: America/New_York}, {time: "08:50", tz: America/New_York}]

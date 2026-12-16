@@ -57,7 +57,8 @@ def context(conn: sqlite3.Connection, market: str, now: datetime, settings: Any)
     """분석·실행·화면이 공유하는 정책과 시장 단위 상한. 계좌별 보호 규칙은 추가로 적용한다."""
     policy = load(conn, market, now)
     state = regime.load(conn, market) or {}
-    ai = market_view.load_view(conn, market, run_date_for(market, now))
+    today = run_date_for(market, now)
+    ai = market_view.load_view(conn, market, today)
     risk, hedge = settings.risk, settings.hedge
     mode = policy["mode"]
     pct, n = risk.max_position_pct, risk.max_positions
@@ -66,12 +67,12 @@ def context(conn: sqlite3.Connection, market: str, now: datetime, settings: Any)
     if mode == "RISK_OFF":
         entry, stance = "blocked", "RISK_OFF"
         reason = "수동 RISK_OFF: 일반 현물 신규·추가 매수 중단"
+    elif hedge.enabled and (why := regime.unavailable_reason(state, today)):
+        entry, stance, pct, n = "unknown", "UNKNOWN", None, None
+        reason = f"{why} — 일반 현물 신규·추가 매수 보류"
     elif mode == "RISK_ON":
         pct, n = min(pct, 0.1), min(n, 2)
         entry, reason = "limited", "수동 RISK_ON: 종목당 최대 10%·2종목, 기존 위험 규칙 적용"
-    elif state.get("state") not in ("bull", "neutral", "bear"):
-        entry, stance, pct, n = "unknown", "UNKNOWN", None, None
-        reason = "국면 기록 없음: 자동 정책의 시장 상태를 확인할 수 없습니다"
     elif hedge.enabled:
         tilt = 0
         if hedge.agent_gate and ai:

@@ -89,3 +89,23 @@ RESEARCH_FAILOVER = Migration(
     ),
     owner="kernel/session",
 )
+
+
+# v24까지 문서와 토론 호출이 같은 원장에 구분 없이 저장됐다. 당시에 사용한 DebateTurn
+# 출력 스키마 해시는 이 마이그레이션에 고정한다. 식별 근거가 없는 호출은 한도에만 합산한다.
+RESEARCH_PURPOSE = Migration(
+    25,
+    "research-call-purpose",
+    statements=(
+        "ALTER TABLE research_calls ADD COLUMN purpose TEXT NOT NULL DEFAULT 'debate' "
+        "CHECK(purpose IN ('debate','document','policy','unknown'))",
+        """UPDATE research_calls SET purpose='unknown'
+           WHERE schema_hash <> 'a695274ddd496dd39d676dff429be301b4ec2dd1ab16c0f49d638af216fbdc30'
+             AND policy_hash NOT IN (
+                 SELECT policy_hash FROM research_policies
+                 UNION SELECT replaced_from_hash FROM research_policies
+                       WHERE replaced_from_hash IS NOT NULL
+             )""",
+    ),
+    owner="kernel/session",
+)

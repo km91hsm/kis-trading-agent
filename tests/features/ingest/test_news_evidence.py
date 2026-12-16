@@ -196,6 +196,7 @@ def test_consent_disabled_or_past_session_hides_completed_articles(archive):
             deps=deps(),
             secrets=Secrets(),
         )
+        assert data["meta"]["schema_version"] == 5
         return data["news_macro"].get("news_evidence")
 
     assert not query(T0)

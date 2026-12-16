@@ -448,3 +448,68 @@ def test_native_saveticker_partial_and_subscription_text_wait_for_the_full_artic
     assert [row["id"] for row in store.waiting_news(tmp_path, since=SINCE, asof=SINCE)] == [
         "extract"
     ]
+
+
+def test_provider_backoff_does_not_reset_isolated_attempt(tmp_path, monkeypatch):
+    from trader.features.ingest import news_analysis_store as store
+    from trader.features.ingest.news_analysis_model import NewsAnalysisError
+
+    now = SINCE + timedelta(hours=1)
+    monkeypatch.setattr(store, "now_iso", lambda **kw: now.isoformat(timespec="microseconds"))
+    store.observe_news(tmp_path, since=SINCE, items=[article("a", body="합성 본문")])
+    attempts = []
+
+    def model(items):
+        attempts.append([item["isolated_retry"] for item in items])
+        if len(attempts) == 2:
+            raise NewsAnalysisError("model_budget")
+        return {item["id"]: {"error": "incomplete_evidence"} for item in items}
+
+    first = store.process_news(tmp_path, since=SINCE, analyze=model)
+    now = datetime.fromisoformat(first["retry_at"])
+    blocked = store.process_news(tmp_path, since=SINCE, analyze=model)
+    assert blocked["reason"] == "model_budget"
+    assert store.news_analysis_status(tmp_path, since=SINCE)["analysis_reasons"] == {
+        "model_budget": 1
+    }
+    assert store.process_news(tmp_path, since=SINCE, analyze=model)["reason"] == "provider_backoff"
+    now = datetime.fromisoformat(blocked["retry_at"]) + timedelta(seconds=1)
+    store.observe_news(tmp_path, since=SINCE, items=[article("b", stamp=now, body="다른 기사")])
+    final = store.process_news(tmp_path, since=SINCE, analyze=model)
+    assert attempts == [[False], [True], [True]]
+    assert final["retry_at"] is None
+    assert store.process_news(tmp_path, since=SINCE, analyze=analyze)["done"] == 1
+
+
+def test_legacy_cache_preserves_single_article_retry_and_suspended_results(tmp_path, monkeypatch):
+    import sqlite3
+
+    from trader.features.ingest import news_analysis_store as store
+
+    now = SINCE + timedelta(hours=1)
+    monkeypatch.setattr(store, "now_iso", lambda **kw: now.isoformat(timespec="microseconds"))
+    store.observe_news(tmp_path, since=SINCE, items=[article(k, body=k + " 원문") for k in "ab"])
+    with sqlite3.connect(tmp_path / "news-analysis.sqlite3") as db:
+        db.execute("PRAGMA user_version=1")
+        if "isolated_retry" in {r[1] for r in db.execute("PRAGMA table_info(documents)")}:
+            db.execute("ALTER TABLE documents DROP COLUMN isolated_retry")
+        db.execute(
+            "UPDATE documents SET status='failed',attempt=1,reason='model_timeout',retry_at=? "
+            "WHERE body='a 원문'",
+            (SINCE.isoformat(),),
+        )
+        db.execute(
+            "UPDATE documents SET status='failed',attempt=2,reason='incomplete_evidence',"
+            "retry_at=NULL WHERE body='b 원문'"
+        )
+    seen = []
+
+    def model(items):
+        seen.extend(items)
+        return analyze(items)
+
+    assert store.process_news(tmp_path, since=SINCE, analyze=model)["done"] == 1
+    assert [item["isolated_retry"] for item in seen] == [True]
+    assert store.news_analysis_status(tmp_path, since=SINCE)["analysis_no_retry"] == 1
+    with sqlite3.connect(tmp_path / "news-analysis.sqlite3") as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 2

@@ -4,8 +4,8 @@
 `approve`). 이 모듈은 게이트(판정)·실행 키 선점·체크포인트·결과 조립만 맡는다. 계좌 모드·일시정지는
 `ExecContext.policy`·`paused` 콜백(accounts 포트)으로 받는다 — 레인은 다른 기능을 import 하지
 않는다. 국면·전략가 기울기·킬스위치·권리 일정은 `ExecContext.ports["regime"]`, 테마는
-`ports["scan"]` 로 받고, 포트가 없으면 bull·기울기 0·킬스위치/블랙아웃 없음·테마 규칙 생략으로
-본다. 알림·로그에는 계좌 id 만 쓴다.
+`ports["scan"]` 로 받는다. 국면 기능이 켜져 있으면 포트·당일 국면 누락 시 일반 매수를 보류한다.
+알림·로그에는 계좌 id 만 쓴다.
 
 메모리 서킷브레이커·RL 사이저(모의 계좌·BUY/ADD 섀도/적용)는 `ports["evaluation"]` 으로 받는다
 (포트가 없으면 생략). 섹터 자동분류(M11)는 아직 없다(README 「알려진 차이」).
@@ -657,9 +657,14 @@ def _agent_tilt(port: Any, conn: sqlite3.Connection, market: str, today: date) -
 
 
 def _risk_policy(ctx: ExecContext, market: str) -> dict:
-    """수동 현물 정책은 별도 포트로 읽는다. 기존 포트는 AUTO 그대로 유지한다."""
+    """일반 현물 매수 판정. 국면 기능이 켜져 있으면 포트 누락도 보류 사유다."""
     getter = getattr(ctx.ports.get("regime"), "risk_policy", None)
-    return getter(ctx.conn, market, ctx.now()) if getter else {"policy": {"mode": "AUTO"}}
+    if getter:
+        return getter(ctx.conn, market, ctx.now())
+    out = {"policy": {"mode": "AUTO"}}
+    if ctx.settings.hedge.enabled:
+        out["effective"] = {"entry": "unknown", "reason": "국면 포트 없음 — 일반 현물 매수 보류"}
+    return out
 
 
 def _theme_of(
@@ -986,6 +991,11 @@ def _execute_account(
     하나. `rl`(evaluation 포트, Sizer) 이 있으면 모의 계좌만 RL 사이저 제안으로 비중을 본다."""
     is_stop_loss = origin.origin == "stop"
     is_hedge = origin.origin in ("hedge", "park")
+    ordinary_buy = (
+        decision.action in ("BUY", "ADD")
+        and not is_hedge
+        and origin.origin not in ("scalp", "stop")
+    )
     mode, note = ctx.policy(ctx.conn, account)
     # 승인 요청으로 가는 경로(approve 모드의 비손절)는 위험 청산이 아니다 — 일시정지 중 승인 요청을
     # 새로 만들지 않는다(승인 실행도 막혀 쌓이기만 한다)
@@ -1041,8 +1051,6 @@ def _execute_account(
         kill = port.killswitch_reason(ctx.conn, account.id) if port is not None else None
 
         def gate(pf: rules.Portfolio) -> rules.RiskVerdict:
-            ordinary_buy = (sized.action in ("BUY", "ADD") and not is_hedge
-                            and origin.origin not in ("scalp", "stop"))
             current = _risk_policy(ctx, market) if ordinary_buy else {"policy": {"mode": "AUTO"}}
             risk_mode = current["policy"]["mode"]
             lim = ctx.settings.risk
@@ -1068,9 +1076,13 @@ def _execute_account(
                 killswitch=kill,
                 trade_block=trade_block,
             )
-            if risk_mode == "RISK_OFF":
-                return verdict.model_copy(update={"approved": False, "adjusted_qty": 0,
-                    "reasons": verdict.reasons + [current["effective"]["reason"]]})
+            entry = current.get("effective", {}).get("entry")
+            if (
+                risk_mode == "RISK_OFF"
+                or entry == "unknown"
+                or (entry == "blocked" and verdict.approved)
+            ):
+                return _reject(verdict, current["effective"]["reason"])
             if risk_mode == "RISK_ON":
                 if len(pf.exposure()) > lim.max_positions:
                     return verdict.model_copy(update={"approved": False, "adjusted_qty": 0,
@@ -1130,7 +1142,7 @@ def _execute_account(
         )
         claimed, verdict, race = _claim(
             deps, key, verdict, portfolio, gate, account_id=account.id, market=market,
-            ticker=decision.ticker, price=price, now=ctx.now(),
+            ticker=decision.ticker, price=price, now=ctx.now(), ordinary_buy=ordinary_buy,
         )  # fmt: skip
         if not claimed:
             key = None
@@ -1229,6 +1241,7 @@ def _claim(
     ticker: str,
     price: Decimal,
     now: datetime,
+    ordinary_buy: bool,
 ) -> tuple[bool, rules.RiskVerdict, list[str]]:
     """실행 키를 잡는다. 매수는 다른 경로의 진행 중 예약을 반영해 게이트를 다시 돌린 뒤에만 키와
     예약(금액)을 한 쓰기 트랜잭션에서 함께 쓴다(줄이거나 거부). 매도는 키만.
@@ -1242,13 +1255,15 @@ def _claim(
     def recheck(inflight: list[dict]) -> tuple[bool, Decimal | None]:
         nonlocal final
         v = first
-        if inflight:
-            v2 = gate(_with_reservations(portfolio, inflight))
+        # 일반 매수는 다른 예약이 없어도 최초 판정 뒤 국면 갱신 실패·정책 변경을 확인한다.
+        if inflight or ordinary_buy:
+            v2 = gate(_with_reservations(portfolio, inflight) if inflight else portfolio)
             if not v2.approved or v2.adjusted_qty <= 0:
-                race.append(
-                    f"동시 판정: 진행 중 매수 예약 {len(inflight)}건 반영 시 거부 — "
-                    + "; ".join(v2.reasons)
+                why = (
+                    f"동시 판정: 진행 중 매수 예약 {len(inflight)}건 반영 시 거부"
+                    if inflight else "매수 예약 직전 재판정 거부"
                 )
+                race.append(why + " — " + "; ".join(v2.reasons))
                 return False, None
             if v2.adjusted_qty < v.adjusted_qty:
                 v = v.model_copy(
@@ -1302,14 +1317,17 @@ def _approval_recheck(ctx: ExecContext) -> Callable[[dict, dict], str | KeepPend
     승인으로 우회하지 않게), bear 로 바뀌었거나(전략가 RISK_ON 기울기 없이), 일일 손실 한도에
     닿았으면 사유(→ 만료). 킬스위치·국면은 `ports["regime"]` 가 있을 때만 본다.
     잔고를 못 읽으면 `KeepPending("balance")` — 판정할 수 없으니 실행하지도 만료시키지도 않는다.
-    일반 현물 BUY는 현재 정책·비중·종목 수 상한도 재검사한다. 수량은 다시 계산하지 않는다."""
+    일반 현물 BUY는 당일 국면을 확인할 수 없으면 보류하고 현재 정책·비중·종목 수 상한도
+    재검사한다. 수량은 다시 계산하지 않는다."""
 
     def recheck(a: dict, order: dict) -> str | KeepPending | None:
         if order.get("side") != "BUY" or order.get("origin") == "hedge":
             return None
-        dec = _decision_row(ctx, a.get("decision_id"))
-        if dec is not None and dec.get("source") == "hedge":
-            return None
+        # 승인 지문에 고정된 origin을 우선한다. 같은 날 결정 행은 다른 경로가 덮어쓸 수 있다.
+        if not order.get("origin"):
+            dec = _decision_row(ctx, a.get("decision_id"))
+            if dec is not None and dec.get("source") == "hedge":
+                return None
         market = str(order.get("market"))
         broker = ctx.brokers.get(a["account_id"])
         today = run_date_for(market, ctx.now())
@@ -1323,17 +1341,25 @@ def _approval_recheck(ctx: ExecContext) -> Callable[[dict, dict], str | KeepPend
             ks = port.killswitch_reason(ctx.conn, a["account_id"])
             if ks:
                 return f"킬스위치(신규 매수 중단): {ks}"
-            if (
-                risk_mode != "RISK_ON" and port.state(ctx.conn, market) == "bear"
-                and _agent_tilt(port, ctx.conn, market, today) <= 0
-            ):
-                return "국면 bear: 신규 매수 중단"
+        if current.get("effective", {}).get("entry") == "unknown":
+            return KeepPending(current["effective"]["reason"])
+        if (
+            port is not None and risk_mode != "RISK_ON"
+            and port.state(ctx.conn, market) == "bear"
+            and _agent_tilt(port, ctx.conn, market, today) <= 0
+        ):
+            return "국면 bear: 신규 매수 중단"
         try:
             pos_list, cash = _balance(broker, market)
         except (KisApiError, ValueError, AttributeError) as e:
             logger.warning("승인 재판정 잔고 조회 실패 #%s %s: %s", a["id"], a["account_id"], e)
             return KeepPending("balance")
         if ordinary:
+            # 잔고를 기다리는 동안 국면이 바뀌거나 오늘 갱신이 실패하면 기존 한도를 쓰지 않는다.
+            latest = _risk_policy(ctx, market)
+            if latest != current:
+                reason = latest.get("effective", {}).get("reason")
+                return KeepPending(f"국면·정책 변경 — {reason}" if reason else "국면·정책 변경")
             lim = stance.limits_for(stance.decide(xledger.realized_pnl_5d(
                 ctx.conn, a["account_id"], today, market=market)), ctx.settings.risk)
             if risk_mode == "RISK_ON":

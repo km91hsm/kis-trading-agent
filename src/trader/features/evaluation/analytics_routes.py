@@ -16,7 +16,7 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
 
-from trader.features.evaluation import analytics_view
+from trader.features.evaluation import analytics_view, policy_trial
 from trader.features.evaluation.rl import report as rl_report
 from trader.features.evaluation.rl import shadow as rl_shadow
 from trader.features.ml import api as ml_api
@@ -88,7 +88,13 @@ def shadow_report(request: Request, market: str | None = None) -> dict:
     if m not in MARKETS:
         m = "KR"
     with closing(request.app.state.deps.conn_factory()) as conn:
-        return analytics_view.shadow_summary(conn, m)
+        deps = request.app.state.deps
+        trial = policy_trial.report(conn, m, policy_trial.version(deps.settings, m))
+        trial.update(
+            enabled=deps.settings.policy_trial.enabled,
+            stages=policy_trial.telemetry(conn, m, deps.now()),
+        )
+        return {**analytics_view.shadow_summary(conn, m), "trial": trial}
 
 
 @analytics_router.get("/calibration")
@@ -181,6 +187,13 @@ SSE_KEYS = (
         "market_views",
         _probe("SELECT COUNT(*), MAX(id), COUNT(matured_at) FROM market_views"),
     ),
-    SseKey("shadow", _probe("SELECT COUNT(*), COUNT(fwd_ret) FROM shadow_portfolios")),
+    SseKey(
+        "shadow",
+        _probe(
+            "SELECT COUNT(*), COUNT(fwd_ret) || "
+            "COALESCE((SELECT ':'||MAX(updated_at) FROM policy_reports) ,'') "
+            "FROM shadow_portfolios"
+        ),
+    ),
     SseKey("memory", _probe("SELECT COUNT(*), COUNT(outcome_at) FROM memory_entries")),
 )

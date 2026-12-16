@@ -7,7 +7,7 @@
 from datetime import date
 from decimal import Decimal
 
-from tests.features.spot.conftest import D, ectx, make_account
+from tests.features.spot.conftest import D, ectx, make_account, seed_regime
 from tests.features.spot.helpers import ok_decision
 from trader.features.accounts.settings import to_broker_account
 from trader.features.scan import events
@@ -90,6 +90,8 @@ def test_sector_cap_rejects_via_scan_port_sector_of(project, conn, settings, por
     dec = Decision(**ok_decision(target_weight=0.1))
     data = {"data": dec.model_dump()}
     spot_ledger.ingest_checkpoint(conn, D, "KR", dec.ticker, "30_decision", data)
+
+    seed_regime(conn, settings)
 
     def run(scan_port):
         broker = FakeBroker(to_broker_account(acct), cash=cash, positions=[held])

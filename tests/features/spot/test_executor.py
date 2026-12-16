@@ -12,7 +12,7 @@ from decimal import Decimal
 
 import pytest
 
-from tests.features.spot.conftest import PRICE, T0, D, make_account
+from tests.features.spot.conftest import PRICE, T0, D, make_account, seed_regime
 from tests.features.spot.helpers import ok_decision
 from trader.features.accounts import api as accounts_api
 from trader.features.accounts import modes
@@ -76,7 +76,9 @@ def _ctx(settings, conn, accounts, brokers, **kw):
 def ectx(project, conn, settings):
     accounts = _accounts()
     brokers = {a.id: _broker(a) for a in accounts}
-    return _ctx(settings, conn, accounts, brokers)
+    port = seed_regime(conn, settings)
+    seed_regime(conn, settings, market="US")
+    return _ctx(settings, conn, accounts, brokers, ports={"regime": port})
 
 
 def _ingest(conn, dec: Decision, market="KR"):
@@ -774,7 +776,7 @@ def test_concurrent_execute_places_one_order(ectx, monkeypatch):
     def worker():
         c = db.connect()
         try:
-            ctx = _ctx(ectx.settings, c, [paper], {paper.id: broker})
+            ctx = _ctx(ectx.settings, c, [paper], {paper.id: broker}, ports=ectx.ports)
             results.extend(
                 executor.execute(ctx, dec, date=D, market="KR", price=PRICE, dry_run=False)
             )

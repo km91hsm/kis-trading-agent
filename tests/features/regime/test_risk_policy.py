@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests.features.conftest import AUTH, web_client
+from trader.features.regime import policy, regime
 from trader.features.regime.feature import FEATURE
 from trader.kernel.ledger import control
 
@@ -34,6 +35,8 @@ def test_policy_contract_missing_data_is_unknown(project):
 def test_multiple_real_confirmation_is_atomic_and_market_scoped(project, conn):
     c = _client(project, [_account("one"), _account("two"), _account("us", markets=("US",)),
                           _account("fo", asset="fo")])
+    regime.update(conn, "KR", closes=[100] * 220, cfg=c.app.state.deps.settings.hedge,
+                  today=NOW.date(), now=NOW)
     body = {"mode": "RISK_ON", "reason": "수동 검토", "confirmations": {"one": "one"}}
     assert c.patch("/api/settings/risk-policy/KR", json=body, headers=AUTH).status_code == 400
     assert conn.execute("SELECT COUNT(*) FROM control_log").fetchone()[0] == 0
@@ -96,10 +99,44 @@ def test_malformed_saved_manual_policy_does_not_enable_buy(project, conn):
 
 
 def test_policy_and_history_rollback_together(project, conn):
-    from trader.features.regime import policy
     conn.execute("CREATE TRIGGER reject_policy_log BEFORE INSERT ON control_log "
                  "BEGIN SELECT RAISE(ABORT, '합성 기록 실패'); END")
     conn.commit()
     with pytest.raises(Exception, match="합성 기록 실패"):
         policy.save(conn, "KR", "RISK_ON", "검토", now=NOW, actor="test")
     assert control.get_flag(conn, "risk_policy:KR") is None
+
+
+@pytest.mark.parametrize("mode", ["AUTO", "RISK_ON"])
+@pytest.mark.parametrize("fault", ["missing", "stale", "future", "ma", "momentum", "vol", "flags"])
+def test_incomplete_regime_holds_ordinary_buys_even_with_manual_policy(conn, settings, mode, fault):
+    row = regime.update(conn, "KR", closes=[100] * 220, cfg=settings.hedge,
+                        today=NOW.date(), now=NOW)
+    if fault == "missing":
+        row = {}
+    elif fault in ("stale", "future"):
+        row["asof"] = "2026-11-09" if fault == "stale" else "2026-11-11"
+    else:
+        field = {"vol": "realized_vol", "flags": "ma_below"}.get(fault, fault)
+        row["signals"][field] = None
+    control.set_flag(conn, "regime:KR", row)
+    policy.save(conn, "KR", mode, "합성 점검", now=NOW, actor="test")
+    result = policy.context(conn, "KR", NOW, settings)
+    assert result["policy"]["mode"] == mode
+    effective = result["effective"]
+    assert effective["entry"] == "unknown" and "보류" in effective["reason"]
+    assert effective["max_positions"] is None and effective["max_position_pct"] is None
+
+
+def test_us_regime_day_follows_new_york_across_kst_midnight(conn, settings):
+    now = datetime(2026, 11, 10, 15, 30, tzinfo=UTC)
+    regime.update(conn, "US", closes=[100] * 220, cfg=settings.hedge,
+                  today=now.date(), now=now)
+    assert policy.context(conn, "US", now, settings)["effective"]["entry"] == "standard"
+    later = now + timedelta(days=1)
+    assert policy.context(conn, "US", later, settings)["effective"]["entry"] == "unknown"
+
+
+def test_disabled_regime_does_not_require_data(conn, settings):
+    s = settings.model_copy(update={"hedge": settings.hedge.model_copy(update={"enabled": False})})
+    assert policy.context(conn, "KR", NOW, s)["effective"]["entry"] == "standard"

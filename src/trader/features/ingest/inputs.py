@@ -72,7 +72,8 @@ def _stuck_done(key: str) -> Callable[[Any], None]:
 logger = logging.getLogger("trader.sources")
 
 # v2: fundamental.history (3개년 + 최근 분기), v3: fundamental.peer (동종업 중앙값)
-SCHEMA_VERSION = 4
+# v5: news_macro.news_evidence 및 sentiment.saveticker의 PDF 분석 근거
+SCHEMA_VERSION = 5
 MAX_PAST = _MAX_PAST  # 정본은 ingest/base
 MAX_FUTURE = timedelta(hours=24)  # 과거와 대칭. 연도 오타 같은 먼 미래만 거부
 

@@ -20,6 +20,7 @@ from typing import Any
 from trader.features.ingest import api as ingest
 from trader.features.regime import regime as regime_mod
 from trader.features.regime import tools
+from trader.features.regime.inputs import proxy_candles
 from trader.features.regime.session_kinds import MARKET, agents_for_runner
 from trader.features.saveticker import api as saveticker
 from trader.kernel.config import KST, Secrets
@@ -112,13 +113,9 @@ def build_inputs(
     index: dict[str, Any] = {"symbol": inst.symbol if inst else None, "closes": []}
     if inst is not None and market_client is not None:
         try:
-            candles = (
-                market_client.get_daily_us(inst.symbol, inst.exchange or "AMS", days=INDEX_CANDLES)
-                if market == "US"
-                else market_client.get_daily_kr(inst.symbol, days=INDEX_CANDLES)
-            )
-            cutoff = asof.date()
-            rows = [c for c in candles if c.date <= cutoff]
+            rows = proxy_candles(
+                market_client, market, cfg, now=asof, days=INDEX_CANDLES + 1
+            )[-INDEX_CANDLES:]
             index["closes"] = [{"date": c.date.isoformat(), "close": str(c.close)} for c in rows]
             if rows:
                 index["high_60"] = str(max(c.high for c in rows))

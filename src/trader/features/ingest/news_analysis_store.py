@@ -58,7 +58,7 @@ CREATE TABLE IF NOT EXISTS documents (
     sha256 TEXT PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'pending', attempt INTEGER NOT NULL DEFAULT 0,
     reason TEXT, retry_at TEXT, global_failure INTEGER NOT NULL DEFAULT 0,
-    analyzed_at TEXT, result TEXT
+    analyzed_at TEXT, result TEXT, isolated_retry INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS editions (
     seq INTEGER PRIMARY KEY, id TEXT NOT NULL, received_at TEXT NOT NULL,
@@ -121,6 +121,22 @@ def _upgrade_body_failures(db):
         db.execute("PRAGMA user_version=1")
 
 
+def _upgrade_isolated_retry(db):
+    """호출 제한 사유를 표시하면서도 같은 판본의 단독 재시도 상태를 유지한다."""
+    if db.execute("PRAGMA user_version").fetchone()[0] != 1:
+        return
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        if "isolated_retry" not in {r[1] for r in db.execute("PRAGMA table_info(documents)")}:
+            db.execute("ALTER TABLE documents ADD COLUMN isolated_retry INTEGER NOT NULL DEFAULT 0")
+        db.executemany(
+            "UPDATE documents SET isolated_retry=1 "
+            "WHERE reason=? AND status IN ('failed','running')",
+            [(reason,) for reason in _ISOLATE],
+        )
+        db.execute("PRAGMA user_version=2")
+
+
 @contextmanager
 def _db(root: Path, *, write: bool):
     path = root / "news-analysis.sqlite3"
@@ -131,6 +147,7 @@ def _db(root: Path, *, write: bool):
             try:
                 db.executescript(_SCHEMA)
                 _upgrade_body_failures(db)
+                _upgrade_isolated_retry(db)
             except BaseException:
                 db.close()
                 raise
@@ -451,7 +468,7 @@ def _claim(db, bounds):
                 "retry_at": blocked,
             }
         rows = db.execute(
-            "SELECT a.id,e.received_at,e.metadata,d.sha256,d.body,d.attempt,d.reason "
+            "SELECT a.id,e.received_at,e.metadata,d.sha256,d.body,d.attempt,d.isolated_retry "
             + _CURRENT
             + " AND (d.status='pending' OR (d.status IN ('running','failed') "
             "AND d.retry_at<=:asof)) "
@@ -461,7 +478,7 @@ def _claim(db, bounds):
         for row in rows:
             meta = json.loads(row["metadata"])
             size = len(meta["title"]) + len(row["body"])
-            isolate = row["reason"] in _ISOLATE
+            isolate = bool(row["isolated_retry"])
             if tasks and (isolate or chars + size > _BATCH_CHARS):
                 break
             ticks, markets = _labels(db, row["id"], bounds["asof"])
@@ -582,9 +599,16 @@ def process_news(root: Path, *, since: datetime, analyze: Callable[[list[dict]],
                         retry = _next_retry(stamp, attempt) if retryable else None
                         last_failure = {"reason": reason, "retry_at": retry}
                     db.execute(
-                        "UPDATE documents SET status=?,reason=?,global_failure=?,retry_at=? "
-                        "WHERE sha256=?",
-                        (state, reason, int(common), retry, doc["sha256"]),
+                        "UPDATE documents SET status=?,reason=?,global_failure=?,retry_at=?,"
+                        "isolated_retry=? WHERE sha256=?",
+                        (
+                            state,
+                            reason,
+                            int(common),
+                            retry,
+                            int(doc["isolated_retry"] or reason in _ISOLATE),
+                            doc["sha256"],
+                        ),
                     )
             return {
                 "status": "failed" if last_failure else "done",

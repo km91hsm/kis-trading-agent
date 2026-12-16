@@ -117,7 +117,7 @@ def test_daemon_refresh_trips_killswitch_and_cancels_open_non_hedge_buys(
     """Ruling P4(옛 `balance._refresh(cancel_buys=…)`·`on_killswitch`): 데몬 잔고 갱신이 실제 NAV 로
     누적 손실 킬스위치를 보고, 켜지면 장중 그 계좌·시장의 당일 미체결 BUY 를 거두되 헤지 ETF 는
     남긴다. dry-run 데몬은 관측만 하고 취소하지 않는다."""
-    from tests.features.spot.conftest import T0, D, ectx
+    from tests.features.spot.conftest import T0, D, ectx, seed_regime
     from tests.features.spot.helpers import ok_decision
     from trader.features.spot import executor
     from trader.features.spot import ledger as spot_ledger
@@ -126,6 +126,7 @@ def test_daemon_refresh_trips_killswitch_and_cancels_open_non_hedge_buys(
 
     accounts = [make_account("paper-main", "paper", "auto")]
     brokers = fake_brokers(accounts)
+    seed_regime(conn, settings)
     ctx = ectx(ports, settings, conn, accounts, brokers)
     for kw in ({}, {"ticker": "114800", "limit_price": 5000.0, "stop_loss": None,
                     "take_profit": None}):  # fmt: skip

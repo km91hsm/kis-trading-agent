@@ -14,6 +14,8 @@ from trader.features.evaluation.jobs import (
     shadow_record_hook,
 )
 from trader.features.evaluation.migrations import MIGRATIONS
+from trader.features.evaluation.policy_ai import AGENT
+from trader.features.evaluation.policy_trial import JOB
 from trader.features.evaluation.ports import PORT
 from trader.features.evaluation.routes import ROUTERS
 from trader.features.evaluation.session_kinds import AGENTS, REFLECT
@@ -39,10 +41,10 @@ FEATURE = Feature(
          NavItem("performance", "rl", "강화학습 분석", 50)),
     control_namespaces=("memory_breaker", "vix_last"),
     ports=(PORT,),
-    jobs=(DAILY_REPORT, PAPER_REVIEW, REFLECT_JOB, RL_TRAIN),
+    jobs=(DAILY_REPORT, PAPER_REVIEW, REFLECT_JOB, RL_TRAIN, JOB),
     queue_kinds=QUEUE_KINDS,
     session_kinds=(REFLECT,),
-    agents=AGENTS,
+    agents=(*AGENTS, AGENT),
     tools=TOOLS,
     telegram_commands=(DAILY,),
     status_sections=(STATUS_SECTION, DISTRIBUTION_SECTION),

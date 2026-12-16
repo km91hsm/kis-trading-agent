@@ -147,7 +147,7 @@ def test_fake_session_without_inputs_fails(lane_ctx, monkeypatch):
 
 def test_analyze_kind_declaration():
     assert ANALYZE.kind == "analyze" and ANALYZE.agents == AGENT_NAMES
-    assert ANALYZE.prompt_section == "" and ANALYZE.timeout_key == "analyze"
+    assert ANALYZE.prompt_section == "analyze" and ANALYZE.timeout_key == "analyze"
     assert ANALYZE.runs_kind == "analyze" and ANALYZE.extra_cap_key is None
     assert ANALYZE.throttle == "hard" and ANALYZE.stdin_extra is None
     assert [s.__name__ for s in ANALYZE.schemas] == ["AnalystReport", "DebateTurn", "Decision"]
@@ -273,3 +273,23 @@ def test_fake_without_codex_writes_single_lane(lane_ctx, monkeypatch):
     assert "20_debate_r0_bull" in stages
     assert not any(s.startswith("20_debatex_") for s in stages)
     assert "by_lane" not in read_checkpoint(d, "25_research_summary")["data"]
+
+
+def test_fake_only_summarizes_once_required_debate_is_complete(lane_ctx, monkeypatch):
+    from trader.features.spot import tools
+
+    monkeypatch.setenv("FAKE_CLAUDE", "1")
+    lane_ctx.settings.llm.codex_debate.enabled = True
+    d = _inputs()
+    for role in ("technical", "fundamental", "news_macro", "sentiment"):
+        report = ok_report(role=role, signal="BUY", confidence=0.8)
+        run_store.write_checkpoint(d, f"10_analyst_{role}", run_store.checkpoint_payload(report))
+    summarize = tools.checkpoint_summarize
+
+    def guard(*args, **kwargs):
+        assert "20_debatex_r1_bear" in list_checkpoints(d)
+        return summarize(*args, **kwargs)
+
+    monkeypatch.setattr(tools, "checkpoint_summarize", guard)
+    assert _run(lane_ctx).ok
+    assert read_checkpoint(d, "25_research_summary")["data"]["lanes"] == ["a", "b"]

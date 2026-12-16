@@ -634,3 +634,12 @@ def test_zero_nav_says_account_value_is_zero_not_cash_shortage():
         assert v.approved is False and v.adjusted_qty == 0
         assert any("평가금액 0" in r for r in v.reasons), v.reasons
         assert not any("가능금액 부족" in r for r in v.reasons), v.reasons
+
+
+def test_unknown_regime_cannot_be_overridden_by_optimistic_tilt():
+    for action in ("BUY", "ADD"):
+        verdict = _eval(ok_decision(action=action), regime="unknown", agent_tilt=1)
+        assert not verdict.approved and verdict.adjusted_qty == 0
+        assert any("보류" in reason for reason in verdict.reasons)
+    assert _eval(ok_decision(), regime="unknown", is_hedge=True).approved
+    assert _eval(ok_decision(), regime="unknown", is_scalp=True).approved

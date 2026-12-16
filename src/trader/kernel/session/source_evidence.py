@@ -66,6 +66,51 @@ def quantities(text):
     return {_quantity(m) for m in _QUANTITY.finditer(_notation(text))}
 
 
+def _quantity_spans(text):
+    # 단위가 없을 때 정규식이 소비한 뒷공백은 경계 검사에서 제외한다.
+    for token in _QUANTITY.finditer(text):
+        yield token.start(), token.end("unit" if token["unit"] else "number")
+
+
+def split_source(body: str, limit: int):
+    """원문을 순서대로 나누되 수치와 그 부호·통화·단위를 같은 조각에 둔다."""
+    if limit < 1:
+        raise ValueError("원문 구간 길이는 양수여야 합니다")
+    if len(body) <= limit:
+        if body:
+            yield body
+        return
+    # ㈜처럼 정규화로 길이가 바뀌는 문자는 원문 좌표를 유지한다. 반환값은 원문 그대로다.
+    folded = body.translate(
+        {ord(c): value for c in set(body) if not c.isascii() and len(value := _notation(c)) == 1}
+    )
+    numbers = _quantity_spans(folded)
+    token = next(numbers, None)
+    start = 0
+    while start < len(body):
+        end = min(start + limit, len(body))
+        if end < len(body):
+            # 문단·단어 경계가 있으면 그곳에서 나누고 공백도 한쪽 조각에 남긴다.
+            lower = start + limit // 2
+            boundary = body.rfind("\n", lower, end)
+            if boundary < 0:
+                boundary = body.rfind(" ", lower, end)
+            if boundary >= lower:
+                end = boundary + 1
+            while token and token[1] <= end:
+                token = next(numbers, None)
+            if token and token[0] < end < token[1]:
+                # 공백 자체가 숫자와 단위 사이일 수도 있다.
+                end = token[0] if token[0] > start else min(start + limit, token[1])
+        yield body[start:end]
+        start = end
+
+
+def source_passages(body: str, prefix: str) -> dict[str, str]:
+    """기사 구간이나 PDF 페이지 안에서만 유효한 인용 번호를 붙인다."""
+    return {f"{prefix}-{i:04d}": span for i, span in enumerate(split_source(body, 240), 1)}
+
+
 def confirmed_tickers(tickers, sources):
     result = []
     for ticker in dict.fromkeys(t.upper() for t in tickers):
@@ -96,14 +141,9 @@ def continuous_quote(body: str, excerpt: str) -> str | None:
         right = _notation(body[hit.end() : hit.end() + 48])
         value = _notation(quote)
         begin, end = len(left), len(left) + len(value)
-        clipped = False
-        for token in _QUANTITY.finditer(left + value + right):
-            if token.start() >= end or token.end() <= begin:
-                continue
-            selection = token.group()[max(0, begin - token.start()) : end - token.start()].strip()
-            if selection and quantities(selection) != {_quantity(token)}:
-                clipped = True
-                break
-        if not clipped:
+        # 001234와 1234처럼 산술값이 같아도 인용에서는 원문의 모든 자릿수가 필요하다.
+        if not any(
+            lo < begin < hi or lo < end < hi for lo, hi in _quantity_spans(left + value + right)
+        ):
             return quote
     return None

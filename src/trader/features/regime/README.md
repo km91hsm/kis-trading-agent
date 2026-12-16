@@ -5,11 +5,11 @@
 - 시장 국면·킬스위치·권리 일정 블랙아웃(tier=service). 국면·킬스위치·블랙아웃 판정은 전부 파이썬 규칙이다.
 - 설정: `settings.yaml` 의 `hedge`·`event_blackout`(`settings.py`: `HedgeCfg`·`HedgeInstrument`·`BlackoutCfg`).
 - 원장 v10 `market_views`(`migrations.py`): 날짜·시장당 1행, 시장 세션 제안(stance·헤지 비중·레버리지·확신)과 성숙 결과(`matured_at`·`index_return`·`hit`).
-- 국면(`regime.py`): 3지표(200일선·모멘텀·변동성) + 보조(전략가 RISK_OFF·KR 외인 수급) → `bull|neutral|bear`, bear 해제는 히스테리시스. 상태는 control `regime:<market>` 한 곳.
+- 국면(`regime.py`): 3지표(200일선·모멘텀·변동성) + 보조(전략가 RISK_OFF·KR 외인 수급) → `bull|neutral|bear`, bear 해제는 히스테리시스. 상태는 control `regime:<market>` 한 곳. 이동평균과 모멘텀·실현변동성에 필요한 최근 `max(ma_days, momentum_days + 1)`개 완성 종가가 모두 양수·유한값이며 최근 마감일의 일봉이 있을 때만 갱신한다. 미국은 현지 휴장과 조기 마감을 반영하고, 국내는 비어 있는 평일을 계좌 포트에서 휴장으로 확인할 때만 건너뛴다. 갱신 실패 시 직전 성공의 `asof`·`state`·`signals`·`streak`은 그대로 두고 `refresh_error`를 기록한다. 실패한 날의 전략가 재판정으로 오류가 사라지거나 연속 일수가 늘지 않는다. 다음 정상 갱신 시 오류 표시가 해제된다.
 - 킬스위치(`killswitch.py`): (계좌·시장) NAV 가 기준 대비 `risk.killswitch_drawdown_pct` 넘게 빠지면 control `killswitch` 를 켠다. 자동 발동은 발동 계좌만, 수동(`/kill`·CLI)은 전 계좌. 해제는 사람만(원인 메모 `MIN_NOTE` 자 이상). 기준은 `killswitch_base:<acct>:<m>`, 입출금 의심은 `killswitch_flow:<acct>:<m>`(기록만).
 - 블랙아웃(`blackout.py`): 예탁원 기준일을 control `ksd_events:KR` 에 종류별 마지막 성공분으로 합쳐 두고, `event_blackout.enabled` 면 기준일 `before_days` 전 ~ `after_days` 뒤 신규 매수 사유를 낸다(국내만, 기본 끔).
 - 포트(`ports.py`): `PORT = Port("regime", build_port)` → `RegimePortImpl`(커널 `RegimePort` 전부). 레인은 `Boot.ports["regime"]` 로 국면(헤지 꺼짐·플래그 없음 → bull)·오늘 시장 판단(`market_view.load_view`)·헤지 종목/상품·비중 clamp(`market_view.clamp_weight`)·킬스위치 사유/관측·블랙아웃 사유를 받는다.
-- 시장 세션(`market_view.py`): 입력 조립 `build_inputs`(국면·지수 proxy 60봉·거시·저장소/구글 거시 뉴스·시장 메모·세이브티커·헤지 보유·모의 계좌 섹터 비중, 절별 오류 격리 `errors`) → `_market_inputs` → 세션 1회 `run_market_view`(`hedge.enabled and hedge.market_session` 아니면·상한이면 생략) → `_market_view` 읽기. 제안은 원장 `market_views` 에 남기고(`record_view`) 만기 뒤 지수 수익으로 채점한다(`mature_views`·`scorecard`). `market_sessions_today` 는 `llm.market_session_cap` 용.
+- 시장 세션(`market_view.py`): 입력 조립 `build_inputs`(국면·지수 proxy 최근 완성 일봉 최대 60개(정량 판정과 같은 `inputs.proxy_candles`로 현지 정규장 마감·조기 마감과 거래량 0 꼬리 확인)·거시·저장소/구글 거시 뉴스·시장 메모·세이브티커·헤지 보유·모의 계좌 섹터 비중, 절별 오류 격리 `errors`) → `_market_inputs` → 세션 1회 `run_market_view`(`hedge.enabled and hedge.market_session` 아니면·상한이면 생략) → `_market_view` 읽기. 제안은 원장 `market_views` 에 남기고(`record_view`) 만기 뒤 지수 수익으로 채점한다(`mature_views`·`scorecard`). `market_sessions_today` 는 `llm.market_session_cap` 용.
 - 세션 종류(`session_kinds.py`): `MARKET`(kind·timeout·runs `market`, 추가 상한 `llm.market_session_cap`, hard 감속). 러너 매핑은 `agents_for_runner()`(AGENTS + 별칭 `orchestrator`).
 - 교차 토론: Codex 토론 참여가 켜져 있고 한도가 되면 두 판(`_market_debate_r<n>_<side>` 와 2판 `_market_debatex_r<n>_<side>`, `market bundle --lane b`)을 돌려 편별로 합치고 판별 원본은 `by_lane` 에 둔다. 아니면 Claude 2인. 시간 연장·도중 실패 처리는 spot 과 같다.
 - 도구(`tools.py`·`tool_cli.py`): `trader tool market bundle|write|summarize`·`trader tool submit-market-view`. 전제조건(`_market_inputs` → `_market_analyst` → 토론 → `_market_summary` → 제출)·`debate_rounds` 상한·파일명↔페이로드 일치는 도구가 강제한다. 제출은 `_market_view` + control `market_view:<m>`(날짜 포함) + `market_views`.
@@ -36,7 +36,7 @@
 
 ## 현물 매수 정책
 
-- `GET /settings/risk-policy`: 시장별 정량 국면·AI 판단 원본·수동 정책·실효 한도·대상 계좌·최근 이력. 기록 없는 국면은 `unknown`으로 표시한다. 계좌별 일시정지·손실·킬스위치 등 추가 제한은 집행 시 적용한다.
+- `GET /settings/risk-policy`: 시장별 정량 국면·AI 판단 원본·수동 정책·실효 한도·대상 계좌·최근 이력. `hedge.enabled`일 때 시장 운영일의 국면 기록이 없거나 기준일이 다르거나 필수 지표가 불완전하거나 갱신에 실패하면 일반 현물 BUY/ADD를 보류한다. 수동 RISK_ON과 AI의 긍정 판단도 이 제한을 풀 수 없다. 이때 `effective.entry`는 `unknown`, 한도는 `null`이며 사유에 매수 보류를 표시한다. 명시적인 수동 RISK_OFF는 계속 `blocked`다. 계좌별 일시정지·손실·킬스위치 등 추가 제한은 집행 시 적용한다.
 - `PATCH /settings/risk-policy/{market}`: `mode`(`AUTO|RISK_ON|RISK_OFF`)·필수 `reason`·실전 현물 계좌별 `confirmations` 사전. WRITE 토큰·동일 출처 및 해당 시장의 모든 실전 현물 계좌 id 재입력을 검증한 뒤 `control.risk_policy:<market>`와 `control_log`를 한 트랜잭션으로 쓴다. SSE는 기존 `control`을 사용한다.
 - 수동 정책은 해당 시장 운영일에만 유효하다. KR은 KST, US는 현지 날짜(run_date_for) 기준 다음 자정에 만료하고 조회/판정에서 쓰기 없이 AUTO로 돌아간다. KST 자정을 넘긴 US 장에도 동일 정책을 유지한다.
 - RISK_ON은 일반 현물 BUY/ADD를 종목당 최대 10%·2종목 및 기존 더 작은 한도에서 허용한다. RISK_OFF는 일반 BUY/ADD를 막는다. 헤지·현금 운용·위험 청산·단타·파생은 이 수동 정책 대상이 아니다.

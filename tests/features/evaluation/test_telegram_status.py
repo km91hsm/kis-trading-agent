@@ -73,13 +73,13 @@ def test_status_section_perf_lines(conn, monkeypatch):
     assert "paper-main KR: 30일" in commands.status_message(_ctx(conn, Sent()))
 
 
-def test_jobs_registered(project):
+def test_jobs_registered(project, settings):
     schedule = load("schedule", build_registry(discover()), path=project / "config" / "x.yaml")
     ctx = SimpleNamespace(gates={"market": lambda job: None})
     got = {
         j.id: j
         for j in daemon_jobs.build(
-            [FEATURE], schedule=schedule, settings=None, markets=["KR", "US"], ctx=ctx
+            [FEATURE], schedule=schedule, settings=settings, markets=["KR", "US"], ctx=ctx
         )
     }
     assert set(got) == {"kr_daily_report", "us_daily_report", "paper_review", "reflect", "rl_train"}

@@ -8,6 +8,8 @@
 from __future__ import annotations
 
 import logging
+from contextlib import closing
+from datetime import date, datetime, timedelta
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict
@@ -15,7 +17,7 @@ from pydantic import BaseModel, ConfigDict
 from trader.features.regime import blackout, inputs, messages
 from trader.features.regime import market_view as mv
 from trader.features.regime import regime as regime_mod
-from trader.kernel.config import KST
+from trader.kernel.config import KST, market_hours
 from trader.kernel.lane.types import LaneContext
 from trader.kernel.notify import messages as kmessages
 from trader.kernel.notify.telegram import NullNotifier
@@ -54,38 +56,59 @@ def _lane(deps, conn) -> LaneContext:
     )
 
 
+def _missing_close(deps, market: str, now: datetime, latest: date) -> date | None:
+    """마지막 봉 뒤 이미 마감한 거래일을 찾는다. KR 휴장은 빈 평일이 있을 때만 조회한다."""
+    day = run_date_for(market, now)
+    if not market_hours.session_over(market, now):
+        day -= timedelta(days=1)
+    holiday_fn = None
+    while day > latest:
+        if market_hours.has_session(market, day):
+            if market == "KR" and holiday_fn is None:
+                factory = getattr(_port(deps), "holiday_fn", None)
+                holiday_fn = factory() if factory else None
+            if holiday_fn is None or not holiday_fn(market, day):
+                return day
+        day -= timedelta(days=1)
+    return None
+
+
 def regime_update(deps, market: str) -> dict:
     """국면 판정 갱신(운영일 1회). 실패하면 직전 상태 유지 + 경고, 전환이면 알림 1건."""
     cfg = deps.settings.hedge
     if not cfg.enabled:
         return {"skipped": "hedge.enabled=false"}
+    now = deps.now()
     try:
         mc = _market_client(deps)
-        closes = [c.close for c in inputs.proxy_candles(mc, market, cfg, now=deps.now())]
-        if not closes:
-            return {"error": "지수 proxy 일봉 없음"}
-        conn = deps.conn_factory()
-        try:
-            out = regime_mod.update(
-                conn,
-                market,
-                closes=closes,
-                cfg=cfg,
-                today=run_date_for(market, deps.now()),
-                vix=inputs.vix(deps.secrets, market),
-                now=deps.now(),
-                flow_weak=inputs.flow_weak_signal(mc, market, cfg),
-            )
-        finally:
-            conn.close()
-    except Exception as e:  # noqa: BLE001 - 국면 갱신 실패가 다음 단계를 막지 않는다
+        days = max(260, regime_mod.required_closes(cfg) + 1)  # 오늘 미완성 봉 여유
+        candles = inputs.proxy_candles(mc, market, cfg, now=now, days=days)
+        missing = _missing_close(deps, market, now, candles[-1].date) if candles else None
+        with closing(deps.conn_factory()) as conn:
+            if missing:
+                out = regime_mod.record_failure(conn, market, f"{missing} 지수 마감 일봉 누락")
+            else:
+                out = regime_mod.update(
+                    conn,
+                    market,
+                    closes=[c.close for c in candles],
+                    cfg=cfg,
+                    today=run_date_for(market, now),
+                    vix=inputs.vix(deps.secrets, market) if candles else None,
+                    now=now,
+                    flow_weak=bool(candles) and inputs.flow_weak_signal(mc, market, cfg),
+                )
+    except Exception as e:  # noqa: BLE001 - 같은 날 성공한 기록도 갱신 실패 뒤에는 매수에 쓰지 않는다
         logger.exception("국면 판정 실패 %s", market)
+        with closing(deps.conn_factory()) as conn:
+            out = regime_mod.record_failure(conn, market, type(e).__name__)
+    if out.get("error"):
         _notifier(deps).send(
             kmessages.event(
-                "국면 판정 실패", f"{market}: {type(e).__name__}: {e} — 직전 상태를 유지해요"
+                "국면 판정 실패", f"{market}: {out['error']} — 직전 상태 유지, 일반 현물 매수 보류"
             )
         )
-        return {"error": f"{type(e).__name__}: {e}"}
+        return out
     if out.get("state") != out.get("prev_state"):
         _notifier(deps).send(
             messages.regime_change(

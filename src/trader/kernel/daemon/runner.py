@@ -62,6 +62,8 @@ class DaemonDeps:
     queue: Any = None
     # 등록된 기능 목록(내장 telegram_poll 이 명령 표를 만든다). Daemon 이 비어 있으면 채운다
     features: list = field(default_factory=list)
+    # 예약 잡은 자동이다. 큐는 요청 원장의 source 를 기준으로 잡마다 별도 값을 전달한다.
+    automatic: bool = True
 
 
 class _DropMaxInstances(logging.Filter):

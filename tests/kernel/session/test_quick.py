@@ -194,3 +194,18 @@ def test_ask_json_passes_oauth_token_from_env_file(conn, agent, project, monkeyp
     seen = {}
     _ask(conn, agent, _runner("```json\n" + json.dumps(GOOD) + "\n```", seen=seen))
     assert seen["kw"]["env"]["CLAUDE_CODE_OAUTH_TOKEN"] == "tok"
+
+
+def test_ask_json_market_is_explicit_and_does_not_split_the_agent_cap(conn, agent):
+    ranker = AgentDef("policy-ranker", agent.path, Verdict)
+    success = _runner(json.dumps(GOOD))
+    assert _ask(conn, ranker, success, market="KR", cap=2) is not None
+    assert _ask(conn, ranker, _runner("실패"), market="US", cap=2) is None
+    assert _ask(conn, ranker, success, market="US", cap=2) is None
+    assert _ask(conn, agent, success) is not None
+    rows = conn.execute("SELECT agent,market,status FROM agent_calls ORDER BY id").fetchall()
+    assert [tuple(row) for row in rows] == [
+        ("policy_ranker", "KR", "ok"),
+        ("policy_ranker", "US", "error"),
+        ("briefing_test", None, "ok"),
+    ]

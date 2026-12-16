@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 import pytest
 
 from tests.features.spot.approval_helpers import fake_brokers, make_account, make_pending, make_port
+from trader.features.regime.ports import RegimePortImpl
 from trader.features.spot.feature import FEATURE
 from trader.features.spot.telegram import handle_approve, handle_callback
 from trader.kernel.execution import ledger as xledger
@@ -81,7 +82,7 @@ def _cctx(conn, settings, accounts, brokers, notifier=None):
         now=lambda: datetime.now(UTC),
         notifier=notifier or Box(),
         features=[FEATURE],
-        ports={"accounts": make_port(accounts, brokers)},
+        ports={"accounts": make_port(accounts, brokers), "regime": RegimePortImpl(settings)},
     )
 
 

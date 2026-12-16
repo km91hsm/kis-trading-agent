@@ -66,7 +66,7 @@ def _answer(pages):
     return {"reviews": reviews, "findings": findings}
 
 
-def _fake_cli(monkeypatch, change=None):
+def _fake_cli(monkeypatch, change=None, *, repair=None):
     from trader.kernel.session import codex, runner
 
     captures = []
@@ -82,7 +82,8 @@ def _fake_cli(monkeypatch, change=None):
         assert len(files) == len(pages) and all(p.parent == Path(kw["cwd"]) for p in files)
         for path, row in zip(files, payload["pages"], strict=True):
             number = row["page"]
-            assert row["text"].strip() == ("" if number == 2 else f"Synthetic basis {number}")
+            text = "".join(row["passages"].values()) if "passages" in row else row["text"]
+            assert text.strip() == ("" if number == 2 else f"Synthetic basis {number}")
             with Image.open(path) as im:
                 pixel = im.convert("RGB").getpixel((im.width // 2, im.height - 12))
             assert pixel == ((255, 0, 0) if number == 2 else (0, 0, 255))
@@ -92,7 +93,9 @@ def _fake_cli(monkeypatch, change=None):
         assert "--ignore-user-config" in cmd and "--ephemeral" in cmd and not kw["shell"]
         captures.append((Path(kw["cwd"]), pages))
         answer = _answer(pages)
-        if change:
+        if repair and "must_cite_pages" in payload:
+            repair(answer, payload)
+        elif change:
             change(answer)
         output = Path(cmd[cmd.index("--output-last-message") + 1])
         output.write_text(json.dumps(answer), encoding="utf-8")
@@ -510,3 +513,35 @@ def test_repair_accepts_a_legible_source_discrepancy_as_cited_risk():
         }
     )
     assert report_model._validated(report, {3: value}, {3})[0]["kind"] == "risk"
+
+
+@pytest.mark.parametrize("invalid", [False, True])
+def test_repair_resolves_only_the_named_pages_passage_and_checks_numeric_claims(
+    tmp_path, monkeypatch, invalid
+):
+    from trader.features.saveticker import report_model
+
+    path = tmp_path / "synthetic.pdf"
+    _document(path, 3)
+
+    def bad_quote(answer):
+        answer["findings"][-1]["evidence"][0]["excerpt"] = "합성 오인용"
+
+    def cite(answer, payload):
+        assert payload["must_cite_pages"] == [3]
+        (page,) = payload["pages"]
+        assert page["page"] == 3
+        (ref,) = page["passages"]
+        note = answer["findings"][0]
+        note["evidence"][0]["excerpt"] = "@p1-0001" if invalid else ref
+        note["text"] = "합성 수익률 -999%"
+
+    calls = _fake_cli(monkeypatch, bad_quote, repair=cite)
+    if invalid:
+        with pytest.raises(report_model.ReportAnalysisError, match="근거"):
+            report_model.analyze_pdf(path)
+    else:
+        out = report_model.analyze_pdf(path)
+        (verified,) = [f for f in out["findings"] if f["pages"] == [3]]
+        assert "999%" not in verified["text"] and "Synthetic basis 3" in verified["text"]
+    assert [pages for _, pages in calls] == [[1, 2, 3], [3]]

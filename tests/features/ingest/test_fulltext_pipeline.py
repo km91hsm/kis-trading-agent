@@ -257,3 +257,33 @@ def test_oversized_saveticker_revision_waits_for_a_complete_replacement(
             assert counts["body_no_retry"] == 1 and counts["pending"] == 0
         else:
             assert counts["pending"] == 1 and counts["waiting_body"] == 0
+
+
+@pytest.mark.parametrize("legacy_cursor", [False, True])
+def test_sync_after_prune_or_a_stale_legacy_cursor_keeps_new_articles(
+    tmp_path, conn, monkeypatch, legacy_cursor
+):
+    from tests.features.saveticker.test_store import capture
+    from trader.features.ingest import fulltext
+    from trader.features.saveticker.store import Store
+    from trader.kernel.ledger import control
+
+    data = tmp_path / "data"
+    analysis = tmp_path / "articles"
+    monkeypatch.setattr(fulltext, "analysis_root", lambda: analysis)
+    first = NOW - timedelta(days=3)
+    store = Store(data)
+    item = {"title": "시험 제목", "kind": "news", "body": "합성 전문", "detail_status": "ok"}
+    store.save(capture([dict(item, id="old")], when=first))
+    assert fulltext.sync_news(conn, since=first, now=NOW, capture_root=tmp_path)["capture"] == 1
+    key = "ingest.fulltext_cursor"
+    saved = control.get_flag(conn, key)
+    assert store.prune(today=NOW.date(), keep_days=1)["revisions"] == 1
+    if legacy_cursor:
+        # 구버전이 순번 1까지 정리하고 같은 경로에서 수집 파일을 다시 만든 상황.
+        control.set_flag(conn, key, {**saved, "version": 1, "capture": 99})
+    Store(data).save(capture([dict(item, id="new")], when=NOW))
+    assert fulltext.sync_news(conn, since=first, now=NOW, capture_root=tmp_path)["capture"] == 1
+    assert fulltext.sync_news(conn, since=first, now=NOW, capture_root=tmp_path)["capture"] == 0
+    assert fulltext.store.news_analysis_status(analysis, since=first)["pending"] == 2
+    assert control.get_flag(conn, key)["capture"] > saved["capture"]

@@ -86,6 +86,9 @@ class Store:
                     received_at TEXT NOT NULL, digest TEXT NOT NULL, payload TEXT NOT NULL,
                     view TEXT NOT NULL DEFAULT '{}'
                 );
+                CREATE TABLE IF NOT EXISTS revision_floor (
+                    singleton INTEGER PRIMARY KEY CHECK(singleton=1), seq INTEGER NOT NULL
+                );
                 CREATE INDEX IF NOT EXISTS revisions_lookup
                     ON revisions(stream, item_id, seq);
                 CREATE INDEX IF NOT EXISTS revisions_news_received
@@ -145,6 +148,11 @@ class Store:
 
     @staticmethod
     def _write_revisions(db, data, *, only_new=False):
+        # BEGIN IMMEDIATE 안에서 개정 번호를 배정한다. 기존 대용량 테이블도 재작성하지 않는다.
+        seq = db.execute(
+            "SELECT max(coalesce((SELECT max(seq) FROM revisions),0),"
+            "coalesce((SELECT seq FROM revision_floor),0))"
+        ).fetchone()[0]
         changed = 0
         for item in data["items"]:
             prior = db.execute(
@@ -172,9 +180,10 @@ class Store:
                     item["group_headline"] = headline
                 digest = _item_digest(data["stream"], item)
             db.execute(
-                "INSERT INTO revisions(stream,item_id,received_at,digest,payload,view) "
-                "VALUES (?,?,?,?,?,?)",
+                "INSERT INTO revisions(seq,stream,item_id,received_at,digest,payload,view) "
+                "VALUES (?,?,?,?,?,?,?)",
                 (
+                    seq + changed + 1,
                     data["stream"],
                     item["id"],
                     data["observed_at"],
@@ -445,6 +454,11 @@ class Store:
         out = {"revisions": 0, "captures": 0, "day_dirs": 0, "pdfs": 0}
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            # INTEGER PRIMARY KEY는 마지막 행을 지우면 번호를 재사용한다. 외부 커서를 보존한다.
+            db.execute(
+                "INSERT INTO revision_floor VALUES(1,coalesce((SELECT max(seq) FROM revisions),0)) "
+                "ON CONFLICT(singleton) DO UPDATE SET seq=max(seq,excluded.seq)"
+            )
             sql = "DELETE FROM revisions WHERE received_at < ?"
             params = [stamp]
             if analyzed_pdfs is not None:

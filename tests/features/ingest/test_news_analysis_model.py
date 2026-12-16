@@ -253,3 +253,59 @@ def test_title_only_body_is_not_sent_to_paid_model(monkeypatch):
     result = news.analyze_news_batch([_item("A", "합성 기사"), _item("B", "합성 본문 정상")])
     assert result["A"] == {"error": "headline_only"}
     assert len(requests[0]) == 1 and result["B"]["findings"]
+
+
+@pytest.mark.parametrize(
+    ("limit", "prefix", "value"),
+    [
+        (240, "가" * 239, "-0.5%"),
+        (240, "나" * 236, "−3,200.40억 원"),
+        (240, "다" * 235, "100 basis points"),
+        (240, "라" * 232, "+$10 million dollars"),
+        (240, "㈜" + "마" * 235, "－２.５０％"),
+        (6_000, "바" * 5995, "-100 억 원"),
+        (48_000, "사" * 47999, "-100bp"),
+    ],
+)
+def test_analysis_parts_preserve_signed_quantities_across_boundaries(limit, prefix, value):
+    from trader.features.ingest import news_analysis_model as news
+
+    body = prefix + value + " 합성 전망."
+    retry = limit != 48_000
+    parts, rejected = news._parts([{**_item("A", body), "isolated_retry": retry}])
+    assert not rejected and "".join(p.body for p in parts) == body
+    assert any(value in p.body for p in parts)
+    if retry:
+        spans = [span for p in parts for span in p.payload["passages"].values()]
+        assert "".join(spans) == body
+        assert any(value in span for span in spans)
+        for part in parts:
+            refs = list(part.payload["passages"])
+            result = news._Article.model_validate(
+                {
+                    "key": part.payload["key"],
+                    "status": "analyzed",
+                    "findings": [
+                        {"kind": "summary", "text": "합성", "tickers": [], "evidence": [key]}
+                        for key in refs
+                    ],
+                }
+            )
+            assert len(news._validated(result, part) or []) == len(refs)
+
+
+@pytest.mark.parametrize(
+    "body,fragment",
+    [("합성 변동률 +0.5%", "0.5%"), ("합성 종목 001234", "1234"), ("합성 배수 1.10", "1.1")],
+)
+def test_unaltered_quote_must_include_even_numerically_equivalent_token(
+    monkeypatch, body, fragment
+):
+    from trader.features.ingest import news_analysis_model as news
+
+    def clip(answers, parts):
+        answers[0]["findings"][0].update(text=fragment, evidence=[fragment])
+
+    _fake(monkeypatch, clip)
+    result = news.analyze_news_batch([_item("A", body)])
+    assert result["A"] == {"error": "incomplete_evidence"}

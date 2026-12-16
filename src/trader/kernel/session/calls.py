@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import logging
 import sqlite3
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 from trader.kernel.config.time import KST
+from trader.kernel.execution.ledger import day_bounds
 from trader.kernel.ledger import db
 
 log = logging.getLogger("trader.session")
@@ -37,6 +38,22 @@ def sessions_today(conn: sqlite3.Connection, now: datetime, *, kind: str | None 
             (kind, ORCHESTRATOR, FAKE_MODEL, start),
         ).fetchone()
     return int(row[0])
+
+
+def ticker_failures(
+    conn: sqlite3.Connection, *, day: date, market: str, ticker: str, kind: str
+) -> tuple[int, int]:
+    """같은 운영일·시장·종목·세션 종류의 (실패 수, 타임아웃 수). 옛 종류 미상 행은 타임아웃만."""
+    lo, hi = day_bounds(day, market)
+    row = conn.execute(
+        "SELECT COUNT(r.id), COUNT(CASE WHEN a.error LIKE '세션 타임아웃%' THEN 1 END) "
+        "FROM agent_calls a LEFT JOIN runs r ON r.id=a.run_id "
+        "WHERE a.agent=? AND COALESCE(a.model,'')<>? AND a.status='error' "
+        "AND a.ticker=? AND a.market=? AND (r.kind=? OR r.id IS NULL) "
+        "AND a.created_at>=? AND a.created_at<?",
+        (ORCHESTRATOR, FAKE_MODEL, ticker, market, kind, lo, hi),
+    ).fetchone()
+    return int(row[0]), int(row[1])
 
 
 def calls_today(conn: sqlite3.Connection, agent: str, now: datetime) -> int:

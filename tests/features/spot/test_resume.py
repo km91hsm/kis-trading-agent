@@ -7,7 +7,7 @@ from decimal import Decimal
 
 import pytest
 
-from tests.features.spot.conftest import T0, D, make_account
+from tests.features.spot.conftest import T0, D, make_account, seed_regime
 from tests.features.spot.helpers import ok_decision, ok_report, ok_turn
 from trader.features.accounts import api as accounts_api
 from trader.features.accounts.ports import AccountsPortImpl
@@ -34,6 +34,7 @@ def ctx(project, conn, settings):
         conn=conn,
         state=project / "state",
         now=lambda: T0,
+        ports={"regime": seed_regime(conn, settings)},
         brokers={a.id: FakeBroker(to_broker_account(a), cash=cash) for a in accounts},
         dry_run=False,
         policy=accounts_api.effective_mode,

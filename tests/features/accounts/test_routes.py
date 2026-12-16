@@ -662,3 +662,30 @@ def test_overview_by_env_only_contains_existing_spot_environments(
     assert body["by_env"]["paper"]["paused"] is True
     empty = overview.totals(fixtures, settings, [], now=NOW, paused=False)
     assert empty["by_env"] == {}
+
+
+def test_positions_sse_refreshes_pnl_when_unchanged_nav_confirms_late_fills(web_client, fixtures):
+    deps = web_client.app.state.deps
+    for side, price in (("BUY", "10"), ("SELL", "13")):
+        order = fixtures.execute(
+            "INSERT INTO orders(account_id,ticker,market,side,qty,order_type,"
+            "status,mode,created_at) "
+            "VALUES ('paper-main','CLOSED','KR',?,1,'market','filled','auto','2026-11-04')",
+            (side,),
+        )
+        fixtures.execute(
+            "INSERT INTO fills(order_id,account_id,qty,price,filled_at,observed_at) "
+            "VALUES (?,'paper-main',1,?,'2026-11-04T05:58:00+00:00','2026-11-04T05:59:30+00:00')",
+            (order.lastrowid, price),
+        )
+    fixtures.commit()
+    before = snapshot(deps)["positions"]
+    assert _rows(web_client)["paper-main"]["pnl_by_market"]["KR"]["total_pnl"] is None
+    fixtures.execute(
+        "UPDATE account_nav SET created_at=? WHERE account_id='paper-main' AND market='KR' "
+        "AND date='2026-11-04'",
+        (NOW.isoformat(),),
+    )
+    fixtures.commit()
+    assert _rows(web_client)["paper-main"]["pnl_by_market"]["KR"]["total_pnl"] == "3"
+    assert snapshot(deps)["positions"] != before

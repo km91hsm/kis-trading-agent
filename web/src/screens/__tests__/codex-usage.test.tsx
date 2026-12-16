@@ -190,3 +190,24 @@ test("Codex 조절이 꺼져 있어도 하루 제한에 닿았으면 그 사실�
   await act(async () => buttonIn(cap, "제한 변경")!.click());
   expect(buttonIn(cap, "기본값으로")!.title).toContain("80회");
 });
+
+test("토론을 꺼도 문서·가상 정책·용도 미확인 호출을 합쳐 하루 한도를 적용한다", async () => {
+  fake = installFakeFetch({
+    ...routes(),
+    "GET /api/system/codex-usage": {
+      ...codex, usage: { ...codex.usage, by_purpose: {
+        debate: { calls: 0, errors: 0, blocked: 0 },
+        document: { calls: 1, errors: 1, blocked: 0 },
+        policy: { calls: 2, errors: 0, blocked: 0 },
+        unknown: { calls: 1, errors: 0, blocked: 0 },
+      } },
+    },
+  });
+  const { container } = render(<Usage />);
+  await flush();
+  const section = container.querySelector('[aria-label="Codex 사용량"]');
+  expect(section?.textContent).toContain("4 / 80회");
+  expect(section?.textContent).toContain("가상 정책 평가");
+  expect(section?.textContent).toContain("용도 미확인");
+  expect(section?.textContent).toContain("하루 호출 제한을 공유");
+});

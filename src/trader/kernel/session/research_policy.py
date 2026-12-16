@@ -713,7 +713,8 @@ def _codex_proven(conn, settings, d, scope, policy, cp, rnd, side) -> bool:
     turn = DebateTurn.model_validate(cp.get("data"))
     call = cp.get("call") or {}
     row = conn.execute(
-        ("SELECT * FROM research_calls WHERE id=? AND provider='codex' AND status='ok'"),
+        "SELECT * FROM research_calls WHERE id=? AND provider='codex' "
+        "AND purpose='debate' AND status='ok'",
         (call.get("call_id"),),
     ).fetchone()
     expected, _ = payload(conn, settings, d, scope, rnd, side=side)
@@ -754,27 +755,36 @@ def status(conn, settings, *, now, limits: dict | None = None):
     except codex_bin.CodexNotFound:
         available = False
     lo, hi = day_bounds(now.astimezone(KST).date(), "KR")
-    row = conn.execute(
-        (
-            "SELECT COALESCE(SUM(counts_toward_cap),0),SUM(status='error'),SUM("
-            "duration_ms),SUM(input_tokens),SUM(outpu"
-            "t_tokens) FROM research_calls WHERE prov"
-            "ider='codex' AND created_at>=? AND creat"
-            "ed_at<?"
-        ),
+    rows = conn.execute(
+        "SELECT purpose, SUM(counts_toward_cap) AS calls, "
+        "SUM(status='error' AND counts_toward_cap=1) AS errors, "
+        "SUM(status='error' AND counts_toward_cap=0) AS blocked, "
+        "SUM(duration_ms) AS duration_ms, SUM(input_tokens) AS input_tokens, "
+        "SUM(output_tokens) AS output_tokens FROM research_calls "
+        "WHERE provider='codex' AND created_at>=? AND created_at<? GROUP BY purpose",
         (lo, hi),
-    ).fetchone()
+    ).fetchall()
+    by_purpose = {
+        purpose: {"calls": 0, "errors": 0, "blocked": 0}
+        for purpose in ("debate", "document", "policy", "unknown")
+    }
+    for row in rows:
+        by_purpose[row["purpose"]] = {key: row[key] for key in ("calls", "errors", "blocked")}
+
+    def token_total(key):
+        values = [row[key] for row in rows if row[key] is not None]
+        return sum(values) if values else None
+
     last = conn.execute(
-        "SELECT error FROM research_calls WHERE p"
-        "rovider='codex' AND status='error' ORDER"
-        " BY id DESC LIMIT 1"
+        "SELECT error FROM research_calls WHERE provider='codex' AND purpose='debate' "
+        "AND status='error' ORDER BY id DESC LIMIT 1"
     ).fetchone()
     # 실행 전 상한 거절은 오류 이력에만 남긴다. 겹친 호출은 시작 순서와 완료 순서가 다를 수 있다.
     last_call = conn.execute(
         "SELECT status, CASE WHEN duration_ms >= 0 THEN "
         "strftime('%Y-%m-%dT%H:%M:%fZ', created_at, printf('+%.3f seconds', duration_ms/1000.0)) "
         "END AS finished_at FROM research_calls WHERE provider='codex' "
-        "AND counts_toward_cap=1 AND status IN ('ok','error') "
+        "AND purpose='debate' AND counts_toward_cap=1 AND status IN ('ok','error') "
         "ORDER BY COALESCE(finished_at, strftime('%Y-%m-%dT%H:%M:%fZ', created_at)) DESC, "
         "id DESC LIMIT 1"
     ).fetchone()
@@ -790,11 +800,13 @@ def status(conn, settings, *, now, limits: dict | None = None):
         "lanes": _v2_lanes(enabled),  # = lanes(current(...)) — status 는 debate_rounds 없이도 돈다
         "usage": {
             "provider": "codex",
-            "calls": row[0],
-            "errors": row[1] or 0,
-            "duration_ms": row[2] or 0,
-            "input_tokens": row[3],
-            "output_tokens": row[4],
+            "by_purpose": by_purpose,
+            "calls": sum(row["calls"] for row in rows),
+            # 기존 전체 오류 합계에는 실행 전 차단도 포함한다. 용도별 집계는 둘을 나눈다.
+            "errors": sum(row["errors"] + row["blocked"] for row in rows),
+            "duration_ms": sum(row["duration_ms"] or 0 for row in rows),
+            "input_tokens": token_total("input_tokens"),
+            "output_tokens": token_total("output_tokens"),
             "cost_usd": None,
             "subscription_utilization": None,
             "daily_call_cap": cap,

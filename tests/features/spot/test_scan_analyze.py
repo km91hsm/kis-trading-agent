@@ -99,6 +99,7 @@ def test_analyze_body_one_session_per_target_continues_on_failure(project, setti
     r = scan_analyze.analyze_body(deps, "KR")
     assert [t for t, *_ in seen] == ["A", "B", "C"]  # 종목당 세션 1회, 실패해도 계속
     assert r["ok"] == 2 and r["failed"] == ["B"]
+    assert r.get("partial") is True and "error" not in r
     assert len(deps.notifier.msgs) == 1 and "분석 실패" in deps.notifier.msgs[0]
 
 
@@ -450,3 +451,109 @@ def test_ensure_quant_failure_still_runs_calibration(project, settings, monkeypa
         scan_analyze._ensure_quant(_deps(project, settings), "005930", "KR", TODAY)
     assert seen == ["005930"]
     assert "05_quant 생성 실패" in caplog.text and "35_calibration 생성 실패" in caplog.text
+
+
+def test_all_failed_and_midway_throttle_preserve_error(project, settings, monkeypatch):
+    deps = _deps(project, settings)
+
+    def fail_then_throttle(spec, *args, **kwargs):
+        if spec.tickers[0]["ticker"] == "B":
+            raise ThrottleBlocked("구독 사용률 감속")
+        return SessionResult(ok=False, error="결정 누락")
+
+    monkeypatch.setattr(scan_analyze, "run_session", fail_then_throttle)
+    r = scan_analyze.analyze_targets(deps, "KR", [{"ticker": "A"}, {"ticker": "B"}], today=TODAY)
+    assert r["failed"] == ["A"] and r["ok"] == 0
+    assert r.get("error") and "감속" in r["skipped"]
+
+
+def test_queue_analysis_failure_closes_both_request_and_run_as_error(project, settings):
+    deps = _deps(project, settings)
+    c = deps.conn_factory()
+    try:
+        jobq.enqueue(c, deps.queue.kinds, "analyze_ticker", {"market": "KR", "ticker": "A"},
+                     source="web", now=NOW)
+        queue_tick(deps, lanes=frozenset({"slow"}))
+        req = jobq.list_recent(c)[0]
+        assert req["status"] == "error" and req["result"]["failed"] == ["A"]
+        row = c.execute("SELECT status FROM runs WHERE kind='analyze_ticker'").fetchone()
+        assert row[0] == "error"
+    finally:
+        c.close()
+
+
+def test_news_requests_cap_incomplete_debate_restarts_but_manual_and_saved_resume_work(
+    project, settings, monkeypatch
+):
+    from pathlib import Path
+
+    from tests.kernel.session.test_runner import _ok_result
+    from trader.features.spot.fake import fake_decision
+    from trader.kernel.session import runner
+    from trader.kernel.session.run_store import checkpoint_payload
+
+    monkeypatch.delenv("FAKE_CLAUDE", raising=False)
+    settings.llm.codex_debate.enabled = True
+    settings.llm.usage_file = None
+    monkeypatch.setattr(runner.claude_bin_mod, "find_claude", lambda *a: Path("/fake/claude"))
+    monkeypatch.setattr(runner, "run_claude", lambda *a, **kw: _ok_result())
+    inputs = Inputs()
+    deps = _deps(project, settings, ports={"inputs": inputs}, dry_run=True)
+    c = deps.conn_factory()
+
+    def submit(source):
+        jobq.enqueue(c, deps.queue.kinds, "analyze_ticker", {"market": "KR", "ticker": "005930"},
+                     source=source, now=NOW)
+        queue_tick(deps, lanes=frozenset({"slow"}))
+        return jobq.list_recent(c)[0]
+
+    try:
+        first = submit("news")
+        for _ in range(4):
+            blocked = submit("news")
+        assert c.execute("SELECT COUNT(*) FROM agent_calls").fetchone()[0] == 2
+        assert first["status"] == "error" and blocked["status"] == "skipped"
+        assert len(inputs.calls) == 1
+        assert submit("web")["status"] == "error"
+        assert len(inputs.calls) == 2
+        d = run_dir(TODAY, "KR", "005930", project / "state")
+        write_checkpoint(d, "30_decision", checkpoint_payload(fake_decision("005930")))
+        assert submit("news")["status"] == "ok"
+        assert len(inputs.calls) == 3
+    finally:
+        c.close()
+
+
+def test_automatic_limits_are_per_local_day_market_ticker_and_kind(project, settings, monkeypatch):
+    from trader.kernel.ledger import runs
+    from trader.kernel.session import calls
+
+    monkeypatch.delenv("FAKE_CLAUDE", raising=False)
+    settings.llm.usage_file = None
+    # 뉴욕 10/8 장중, KST 자정 후. 같은 운영일의 자정 전 실패도 합산한다.
+    now = datetime(2026, 10, 8, 18, tzinfo=UTC)
+    deps = _deps(project, settings, now=now)
+    seen = []
+    _runner(monkeypatch, seen)
+    c = deps.conn_factory()
+    try:
+        for kind, market, ticker, created, model in [
+            ("analyze", "US", "A", now - timedelta(hours=4), "sonnet"),
+            ("analyze", "KR", "B", now - timedelta(hours=4), "sonnet"),
+            ("analyze", "US", "B", now - timedelta(days=1), "sonnet"),
+            ("resume", "US", "B", now, "sonnet"),
+            ("analyze", "US", "B", now, "fake"),
+        ]:
+            for _ in range(2):
+                rid = runs.start(c, kind, market)
+                cid = calls.start_call(c, rid, agent=calls.ORCHESTRATOR, model=model, market=market,
+                                       ticker=ticker, session_id="x", now=created)
+                calls.finish_call(c, cid, status="error", error="결정 없음")
+                runs.finish(c, rid, "error")
+        out = scan_analyze.analyze_targets(
+            deps, "US", [{"ticker": "A"}, {"ticker": "B"}], today=TODAY
+        )
+        assert [t for t, *_ in seen] == ["B"]
+        assert out["ok"] == 1 and out["retry_limited"] == ["A"]
+    finally:
+        c.close()

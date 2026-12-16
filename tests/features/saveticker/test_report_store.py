@@ -312,3 +312,20 @@ def test_prune_protects_queued_pdf_and_revision_until_success(tmp_path):
     source.prune(today=today, keep_days=10, analyzed_pdfs=report_store.completed_hashes(tmp_path))
     assert not file.exists()
     assert report_store.report_status(tmp_path)["done"] == 1
+
+
+def test_timeout_delays_only_the_affected_pdf(tmp_path):
+    from trader.features.saveticker import report_store
+    from trader.features.saveticker.report_model import ReportAnalysisError
+
+    def timeout(_path):
+        raise ReportAnalysisError("model_timeout")
+
+    older = _attachment(tmp_path, b"%PDF-small")
+    newer = _attachment(tmp_path, b"%PDF-long")
+    _record(tmp_path, "2026-01-01", START, older)
+    _record(tmp_path, "2026-01-02", START, newer)
+    failure = report_store.process_one(tmp_path, timeout)
+    assert failure["sha256"] == newer.sha256 and failure["retry_at"]
+    assert report_store.process_one(tmp_path, _analyze).get("sha256") == older.sha256
+    assert report_store.process_one(tmp_path, _analyze)["status"] == "idle"
