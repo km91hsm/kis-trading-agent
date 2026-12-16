@@ -186,3 +186,11 @@ def test_probe_usage_record_failure_closes_row(conn, monkeypatch):
     )
     assert "error" in out
     assert conn.execute("SELECT status FROM agent_calls").fetchone()[0] == "error"
+
+
+def test_ask_json_passes_oauth_token_from_env_file(conn, agent, project, monkeypatch):
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    (project / "secrets" / ".env").write_text("CLAUDE_CODE_OAUTH_TOKEN=tok\n", encoding="utf-8")
+    seen = {}
+    _ask(conn, agent, _runner("```json\n" + json.dumps(GOOD) + "\n```", seen=seen))
+    assert seen["kw"]["env"]["CLAUDE_CODE_OAUTH_TOKEN"] == "tok"

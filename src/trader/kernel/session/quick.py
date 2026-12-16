@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import re
 import shutil
 import sqlite3
@@ -83,11 +82,7 @@ def _spawn(
             "--append-system-prompt", prompt, "--session-id", session_id,
             "--max-budget-usd", str(BUDGET_USD),
         ]  # fmt: skip
-        env = {
-            **os.environ,
-            "CLAUDE_CODE_RETRY_WATCHDOG": "1",
-            "PATH": claude_bin_mod.child_path(Path(bin_path)),
-        }
+        env = {**claude_bin_mod.child_env(Path(bin_path)), "CLAUDE_CODE_RETRY_WATCHDOG": "1"}
         return (runner or runner_mod.run_claude)(
             cmd,
             input=stdin,

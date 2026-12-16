@@ -92,6 +92,9 @@
 ## 3. 처음 설정
 
 1. **Claude Code 준비**: https://claude.ai/code 안내대로 `claude` 를 설치하고 한 번 로그인합니다(`claude --version` 확인).
+   데몬 세션이 로그인 만료로 멈추지 않게 하려면 `claude setup-token` 으로 1년짜리 토큰을 받아
+   `secrets/.env` 에 `CLAUDE_CODE_OAUTH_TOKEN=<토큰>` 한 줄을 넣습니다(분석 세션만 이 토큰을 쓰고,
+   없으면 기존 로그인을 씁니다. 1년 뒤 다시 받습니다).
 2. **앱 실행**: 처음 실행하면 데이터 폴더에 `config/`·`secrets/`·`state/`·`docs/` 가 생기고 웹 UI 가 열립니다.
 3. **키 넣기**: ▲ 메뉴 **데이터 폴더 열기** → `secrets/.env` 에 `secrets/.env.example` 의 이름대로 줄을 덧붙입니다
    (KIS 모의·실전 앱키, DART, FRED, 네이버 API, 텔레그램 봇 토큰·chat_id). 이미 들어 있는 `WEB_TOKEN` 줄은 그대로 둡니다.
