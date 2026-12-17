@@ -165,20 +165,23 @@ def strategy_signal(conn, settings, market, now, variant, holiday_fn):
 def strategy_bar(conn, settings, market, now, ticker, holiday_fn, latest_row=None):
     """장전 선점 때 저장된 종가는 신규 매수 차단·AI 실패 시에도 보유 판단에 쓴다."""
     snapshot = _snapshot(conn, settings, market, now, holiday_fn)
-    if not snapshot:
-        # 평가 중지·장전 작업 누락 중에도 보유분의 종가 보호를 유지한다.
-        if not latest_row:
-            return None
-        day = policy_trial.previous(market, now, holiday_fn)
-        row = latest_row(ticker, market, day)
-        if not row or row.get("date") != day.isoformat():
-            return None
-        close, volume = float(row["close"]), float(row["volume"])
-        if not (0 < close < math.inf and 0 < volume < math.inf):
-            return None
-        return {"day": day.isoformat(), "close": close}
-    _, frame, _ = snapshot
-    bar = frame["bars"].get(ticker)
-    if not bar or not _tradable(bar):
+    if snapshot:
+        _, frame, _ = snapshot
+        bar = frame["bars"].get(ticker)
+        if bar:
+            if _tradable(bar):
+                return {"day": frame["date"], "close": float(bar["close"])}
+            # 확인된 거래정지·체결 불가 상태를 단순 종가로 덮어쓰지 않는다.
+            if bar.get("halted") or bar.get("locked") or bar.get("tradable") is False:
+                return None
+    # 평가 중지, 장전 작업 누락, 유니버스에서 빠진 보유 종목도 보호한다.
+    if not latest_row:
         return None
-    return {"day": frame["date"], "close": float(bar["close"])}
+    day = policy_trial.previous(market, now, holiday_fn)
+    row = latest_row(ticker, market, day)
+    if not row or row.get("date") != day.isoformat():
+        return None
+    close, volume = float(row["close"]), float(row["volume"])
+    if not (0 < close < math.inf and 0 < volume < math.inf):
+        return None
+    return {"day": day.isoformat(), "close": close}

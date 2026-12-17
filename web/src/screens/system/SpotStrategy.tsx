@@ -7,6 +7,7 @@ import { WriteAuthNotice, useWriteAuth } from "../../components/WriteAuthNotice"
 import { ApiError, errorText, patchJson } from "../../lib/api";
 import { termLabel } from "../../lib/glossary";
 import { useResource } from "../../lib/hooks";
+import type { UsageResp } from "../../lib/usage";
 import { strategyName } from "../../lib/spot-strategy";
 import { body } from "../performance/ResourceView";
 import { marketName, policyTime, type RiskMarket } from "./risk-policy";
@@ -101,7 +102,8 @@ function Editor({ row, enabled, onClose, onSaved, reload }: {
       <p className="risk-policy-note">최대 2종목입니다. {kind === "auto" || sizing === "half"
         ? "‘위험 시 절반’은 최근 5거래일간 하락한 종목이 70% 이상이면 신규 비중을 절반으로 줄입니다. " : ""}
         기존 정책의 자동 하락장 차단과 시장 AI 제한은 적용하지 않습니다. 수동 리스크 OFF와 계좌 위험 한도는 유지합니다.</p>
-      <p className="risk-policy-note">저장 이후 생성된 신호만 사용합니다. 정규장 마지막 15분 동안 종목별로 지정가 주문을 한 번 시도합니다. 종가 체결은 보장되지 않습니다. 승인 모드에서는 집행 전에 다시 검사합니다.</p>
+      <p className="risk-policy-note">기존 보유분과 미체결 매수도 한도에 포함합니다. 한도가 차면 새로 매수하지 않습니다. 전환 전 보유분에는 기존 손절을 유지하며 기존 정책의 판단 매도는 중단합니다.</p>
+      <p className="risk-policy-note">저장 이후 생성된 신호만 사용합니다. 정규장 마지막 15분 동안 종목별로 지정가 주문을 한 번 시도합니다. 종가 체결은 보장되지 않습니다. 단순 만기는 승인과 일시정지 설정을 따릅니다. 손절은 일시정지 중에도 작동합니다.</p>
     </>}
     <label>변경 사유 (필수)<textarea rows={2} maxLength={500} required disabled={busy}
       value={reason} onChange={e => setReason(e.target.value)} /></label>
@@ -126,6 +128,7 @@ function Editor({ row, enabled, onClose, onSaved, reload }: {
 }
 
 export function SpotStrategy({ markets }: { markets?: RiskMarket[] }) {
+  const throttle = useResource<UsageResp>("/system/usage", undefined, ["usage"]).data?.throttle;
   const resource = useResource<Settings>(endpoint, undefined, ["accounts", "control", "approvals", "orders"]);
   const auth = useWriteAuth();
   const [editing, setEditing] = useState<Selection | null>(null);
@@ -169,6 +172,9 @@ export function SpotStrategy({ markets }: { markets?: RiskMarket[] }) {
       ];
       return <>
         <WriteAuthNotice available={auth} />
+        {data.trial_enabled && throttle?.enabled && (throttle.state === "soft" || throttle.state === "hard") &&
+          <p className="strategy-caution"><strong>새 장전 분석 보류</strong> · {throttle.reason} <br />
+            오늘 완료된 판단은 유지됩니다. 유효한 판단이 없으면 신규 정책은 매수하지 않습니다.</p>}
         {data.paused && <p className="strategy-caution">전체 자동매매가 일시정지 상태입니다.</p>}
         {!data.trial_enabled && <p className="strategy-caution">가상 평가가 꺼져 있어 신규 정책을 선택할 수 없습니다. 설정 파일의 <code>policy_trial.enabled</code>를 켜면 장전 평가에 AI 구독 사용량이 발생합니다.</p>}
         <Table columns={columns} rows={data.selections} rowKey={keyOf} empty="운영 중인 현물 계좌가 없습니다." />

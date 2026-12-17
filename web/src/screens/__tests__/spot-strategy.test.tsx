@@ -175,3 +175,16 @@ test("변경 확인 중 승인 모드가 자동으로 바뀌면 확인을 중단
   expect(panel.textContent).toContain("다시 확인");
   expect(patches()).toHaveLength(0);
 });
+
+test("사용량 제한과 기존 보유분의 진입 한도를 구분한다", async () => {
+  const panel = await mount({
+    "GET /api/system/usage": { throttle: { enabled: true, state: "soft", reason: "합성 7일 사용률 84%" } },
+  });
+  expect(panel.textContent).toContain("새 장전 분석 보류");
+  expect(panel.textContent).toContain("합성 7일 사용률 84%");
+  await click(panel, "demo 국내 정책 변경");
+  await click(panel, "AI 자동");
+  expect(panel.textContent).toContain("기존 보유분과 미체결 매수");
+  expect(panel.textContent).toContain("단순 만기");
+  expect(patches()).toHaveLength(0);
+});

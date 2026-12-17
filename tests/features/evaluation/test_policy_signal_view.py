@@ -294,3 +294,22 @@ def test_after_reload_check_against_current_settings(conn, record, settings):
     new.risk.stop_loss_pct = -0.06
     assert port.strategy_signal(conn, "KR", KR_NOW, "auto-5-pass", open_day, new) is None
     assert port.strategy_bar(conn, "KR", KR_NOW, "6", open_day, new) is None
+
+
+@pytest.mark.parametrize("value", [None, -1, 0])
+def test_missing_held_close_can_recover_exact_day_but_not_known_halt(
+    conn, record, monkeypatch, value
+):
+    port = record()
+    facts = {"date": "2026-10-21", "close": 150, "volume": 540}
+    monkeypatch.setattr(port, "_latest_row", lambda *a: facts)
+    if value is None:
+        conn.execute("UPDATE policy_days SET frame=json_remove(frame,'$.bars.1')")
+    else:
+        conn.execute("UPDATE policy_days SET frame=json_set(frame,'$.bars.1.close',?)", (value,))
+    assert port.strategy_bar(conn, "KR", KR_NOW, "1", open_day) == {
+        "day": "2026-10-21",
+        "close": 150,
+    }
+    conn.execute("UPDATE policy_days SET frame=json_set(frame,'$.bars.1.halted',1)")
+    assert port.strategy_bar(conn, "KR", KR_NOW, "1", open_day) is None

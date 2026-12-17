@@ -320,3 +320,15 @@ def test_novel_items_caps_pending_and_marks_oldest_overflow_seen(conn):
     assert [n["url"] for n in novel] == ["https://c/3", "https://c/4"]
     flags = dict(conn.execute("SELECT url, novel FROM news_items").fetchall())
     assert [flags[f"https://c/{i}"] for i in range(5)] == [0, 0, 0, 1, 1]
+
+
+def test_news_char_mask_preserves_repeated_character_intersection():
+    """글자 중복 횟수와 새 글자가 추가되기 전 만든 마스크도 정확히 비교한다."""
+    from collections import Counter
+
+    samples = ["", "합성 가나다 가나다", "다다다다나", "AB a🙂", "다다🙂다"]
+    bits = {}
+    masks = {s: news_store._char_mask(s, bits) for s in samples}
+    for a in samples:
+        for b in samples:
+            assert (masks[a] & masks[b]).bit_count() == (Counter(a) & Counter(b)).total()

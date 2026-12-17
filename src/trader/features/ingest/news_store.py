@@ -330,16 +330,15 @@ def _features(title: str) -> tuple[str, set[str], set[str]]:
 _Feat = tuple[str, set[str], set[str]]
 
 
-def _char_multiset(s: str) -> frozenset[tuple[str, int]]:
-    """글자 다중집합을 (글자, k번째) 집합으로. 두 집합의 교집합 크기 = 다중집합 교집합 크기라
-    `SequenceMatcher.quick_ratio()` 의 matches 를 C 수준 집합 연산 한 번으로 얻는다."""
+def _char_mask(s: str, bits: dict[tuple[str, int], int]) -> int:
+    """같은 풀의 (글자, k번째)에 한 비트씩 배정한다. AND의 1 개수가 다중집합 교집합 크기다."""
     seen: dict[str, int] = {}
-    out = []
+    mask = 0
     for c in s:
         k = seen.get(c, 0) + 1
         seen[c] = k
-        out.append((c, k))
-    return frozenset(out)
+        mask |= 1 << bits.setdefault((c, k), len(bits))
+    return mask
 
 
 def _similar_f(fa: _Feat, fb: _Feat, *, jaccard: float, ratio: float) -> bool:
@@ -369,19 +368,20 @@ class _Pool:
     - SequenceMatcher ≥ ratio(>0) 는 2·min(길이)/(길이 합) ≥ ratio 여야 하므로 길이 창으로 찾는다.
     후보의 최종 판정은 `_similar_f` 그대로라 결과는 전수 비교와 같다(임계값이 0 이하이면 전수)."""
 
-    __slots__ = ("items", "by_tok", "by_len", "sms", "mss")
+    __slots__ = ("items", "by_tok", "by_len", "sms", "mss", "bits")
 
     def __init__(self) -> None:
         self.items: list[_Feat] = []
         self.sms: dict[int, SequenceMatcher] = {}  # 항목별 seq2 고정 matcher(처음 쓸 때 만든다)
-        self.mss: list[frozenset] = []  # 항목별 글자 다중집합
+        self.mss: list[int] = []  # 항목별 글자 다중집합
+        self.bits: dict[tuple[str, int], int] = {}
         self.by_tok: dict[str, list[int]] = {}
         self.by_len: dict[int, list[int]] = {}
 
     def add(self, f: _Feat) -> None:
         i = len(self.items)
         self.items.append(f)
-        self.mss.append(_char_multiset(f[0]))
+        self.mss.append(_char_mask(f[0], self.bits))
         for t in f[1]:
             self.by_tok.setdefault(t, []).append(i)
         self.by_len.setdefault(len(f[0]), []).append(i)
@@ -411,7 +411,7 @@ class _Pool:
         # 2·min/(la+lb) ≥ r ⇔ la·r/(2−r) ≤ lb ≤ la·(2−r)/r. 부동소수 경계는 한 칸 넓혀 잡는다
         lo = max(1, int(la * ratio / (2 - ratio)) - 1) if ratio < 2 else la
         hi = int(la * (2 - ratio) / ratio) + 1
-        msa: frozenset | None = None
+        msa: int | None = None
         sms, mss = self.sms, self.mss
         for n, ids in self.by_len.items():
             if n < lo or n > hi:
@@ -420,9 +420,9 @@ class _Pool:
             if 2.0 * min(la, n) / length < ratio:
                 continue
             if msa is None:
-                msa = _char_multiset(na)
+                msa = _char_mask(na, self.bits)
             for i in ids:
-                if 2.0 * len(msa & mss[i]) / length < ratio:
+                if 2.0 * (msa & mss[i]).bit_count() / length < ratio:
                     continue
                 sm = sms.get(i)
                 if sm is None:
