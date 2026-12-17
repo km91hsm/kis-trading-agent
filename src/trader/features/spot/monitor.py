@@ -298,7 +298,7 @@ def _strategy_signal(
         read = getattr(ex.ports.get("evaluation"), "strategy_bar", None)
         if read is not None:
             try:
-                bar = read(ex.conn, market, now, pos.ticker, holiday)
+                bar = read(ex.conn, market, now, pos.ticker, holiday, ex.settings)
                 hit = strategy_lots.trigger(ex.conn, lot, today, bar)
             except Exception as e:  # noqa: BLE001 - 종가를 모르면 해당 판정만 유보한다
                 logger.warning("전략 종가 확인 실패 %s %s: %s", market, pos.ticker, e)
@@ -323,7 +323,10 @@ def _strategy_signal(
         if rules._trading_days_between(lot.entry, today, holidays) < lot.hold:
             return None
         reason = f"{lot.hold}거래일 만기"
-    return Signal("strategy_exit", quote, {"reason": f"{lot.variant} · {reason} · 마감 청산"})
+    return Signal(
+        "strategy_exit", quote,
+        {"reason": f"{lot.variant} · {reason} · 마감 청산", "expiry": not hit},
+    )
 
 
 def _check_one(
@@ -683,11 +686,14 @@ def _sell_now(
     # 실제로 손절 주문을 낼 수 있는 상태인가 — 아니면 KIS 쓰기(미체결 SELL 취소)를 하지 않는다.
     # off·dry-run 에서 취소만 하고 손절은 안 내면 보호 매도만 사라진다(전체 검토 O5)
     dry_run = ctx.dry_run or ex.dry_run
+    expiry = lot is not None and sig.detail.get("expiry")
+    if expiry and paused:
+        return 0
     live = not dry_run and mode != "off"
     if live and _blocked_by_open_sell(ctx, account, market, pos.ticker, local_day):
         # 아침 TRIM 지정가 같은 미체결 SELL 이 하루 종일 손절을 막으면 안 된다 → 취소하고 진행.
         # 취소가 안 되면(응답 실패·이미 체결 중) 보수적으로 막힌 채 둔다
-        if not _cancel_open_sells(ctx, account, market, pos, local_day, quote):
+        if expiry or not _cancel_open_sells(ctx, account, market, pos, local_day, quote):
             return 0
     max_qty = None
     if lot is not None:
@@ -699,7 +705,7 @@ def _sell_now(
         if current is None or current.order_id != lot.order_id:
             return 0
         max_qty = {account.id: min(pos.qty - leg_qty, current.qty or pos.qty)}
-    if live:
+    if live and not expiry:
         _cancel_open_buys(ctx, account, market, pos, local_day)
         xledger.expire_pending_buys(
             ex.conn,
@@ -732,7 +738,9 @@ def _sell_now(
             exchange=_exchange(ctx, pos),
             dry_run=dry_run,
             is_stop_loss=True,
-            exec_tag="strategy_exit" if lot is not None else None,
+            exec_tag=(
+                f"expiry-{lot.order_id}" if expiry else "strategy_exit" if lot is not None else None
+            ),
             max_qty=max_qty,
             extra_note=sig.detail.get("reason"),
             decision_id=(latest or {}).get("id"),

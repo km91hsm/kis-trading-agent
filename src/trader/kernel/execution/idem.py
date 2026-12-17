@@ -208,7 +208,10 @@ class ExecKeyStore:
         그 뒤에 잔고를 본 판정은 이 주문·요청을 스냅샷으로 본다(그 전 판정에는 진행 중 예약)."""
         when = at or now_iso()
         if order_id is not None:
-            self.conn.execute("UPDATE exec_locks SET order_id=? WHERE key=?", (order_id, key))
+            self.conn.execute(
+                "UPDATE exec_locks SET order_id=? WHERE key=? AND order_id IS NOT ?",
+                (order_id, key, order_id),
+            )
         if approval_id is not None:
             self.conn.execute("UPDATE exec_locks SET approval_id=? WHERE key=?", (approval_id, key))
         if order_id is not None or approval_id is not None:

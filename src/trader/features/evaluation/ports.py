@@ -59,11 +59,12 @@ class EvaluationPortImpl:
         now: datetime,
         variant: str,
         holiday_fn: Callable[[str, date], bool],
+        settings: Any | None = None,
     ) -> dict | None:
         """시장별 장전 신호만 조회한다. 판단을 새로 만들거나 원장을 쓰지 않는다."""
         try:
             return policy_signal_view.strategy_signal(
-                conn, self._settings, market, now, variant, holiday_fn
+                conn, settings or self._settings, market, now, variant, holiday_fn
             )
         except Exception as exc:
             logger.warning("장전 정책 신호 확인 실패 %s: %s", market, type(exc).__name__)
@@ -76,11 +77,12 @@ class EvaluationPortImpl:
         now: datetime,
         ticker: str,
         holiday_fn: Callable[[str, date], bool],
+        settings: Any | None = None,
     ) -> dict | None:
         """보유 판단용 직전 거래일 종가를 조회한다."""
         try:
             return policy_signal_view.strategy_bar(
-                conn, self._settings, market, now, ticker, holiday_fn
+                conn, settings or self._settings, market, now, ticker, holiday_fn, self._latest_row
             )
         except Exception as exc:
             logger.warning("장전 정책 종가 확인 실패 %s: %s", market, type(exc).__name__)

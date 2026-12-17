@@ -10,18 +10,22 @@ from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 
+from pydantic import Field
+
 from trader.features.spot import ledger as spot_ledger
 from trader.features.spot import rules, strategy, strategy_lots, tradability
 from trader.features.spot.schemas import Decision
 from trader.kernel.broker.ticks import quantize_price
 from trader.kernel.config import market_hours
 from trader.kernel.config.time import MARKET_TZ
-from trader.kernel.execution.types import OrderBookkeepingError
+from trader.kernel.execution import ledger as xledger
+from trader.kernel.execution.types import OPEN_STATUSES, OrderBookkeepingError
 from trader.kernel.ledger import control
 from trader.kernel.session import runner
 
 logger = logging.getLogger("trader.spot.strategy")
 STAGE = "50_order_ranked"
+EXPIRY = "55_order_expiry"
 ORDINARY = ("llm", "reprice", "rebalance")
 
 
@@ -41,6 +45,14 @@ def legacy_allowed(ctx, account, market, ticker) -> bool:
     return not strategy_lots.managed(
         ctx.conn, account.id, market, ticker, registered_at=getattr(account, "registered_at", None)
     )
+
+
+class RankedDecision(Decision):
+    """계좌의 가격·손절·목표가 계산에는 십진수를 그대로 유지한다."""
+
+    limit_price: Decimal = Field(gt=0)
+    stop_loss: Decimal = Field(gt=0)
+    take_profit: Decimal = Field(gt=0)
 
 
 @dataclass(frozen=True)
@@ -108,7 +120,7 @@ def _signal(ctx, account, market, choice):
     if not closing(market, now) or ctx.holiday_fn(market, today) is not False:
         return None
     signal = ctx.ports["evaluation"].strategy_signal(
-        ctx.conn, market, now, choice["strategy"], ctx.holiday_fn
+        ctx.conn, market, now, choice["strategy"], ctx.holiday_fn, ctx.settings
     )
     if not signal or not choice["changed_at"]:
         return None
@@ -143,7 +155,10 @@ def _entry(ctx, account, market, choice, signal, pick, *, limit=None):
         return None
     exchange = None
     if market == "US":
-        exchange = spot_ledger.exchange_of(ctx.conn, market, ticker)
+        observed = spot_ledger.exchange_of(ctx.conn, market, ticker)
+        if observed and pick.get("exchange") and observed != pick["exchange"]:
+            return None
+        exchange = pick.get("exchange") or observed
         if exchange not in ("NAS", "NYS", "AMS"):
             return None
         q = ctx.market_client.get_price_us(ticker, exchange)
@@ -163,18 +178,19 @@ def _entry(ctx, account, market, choice, signal, pick, *, limit=None):
     px = limit if limit is not None else quantize_price(market, q.price)
     atr = Decimal(str(pick["atr"]))
     stop = px - min(2 * atr, -px * Decimal(str(ctx.settings.risk.stop_loss_pct)))
-    if not 0 < stop < min(px, q.price) or not pick["target"] or pick["target"] <= max(px, q.price):
+    target = Decimal(str(pick["target"] or 0))
+    if not 0 < stop < min(px, q.price) or not target.is_finite() or target <= max(px, q.price):
         return None
     kind = "전원 관망 시 조건부 편입" if pick["forced"] else "AI 매수"
     label = "단기" if signal["hold"] == 5 else "중기"
-    dec = Decision(
+    dec = RankedDecision(
         ticker=ticker,
         action="BUY",
         target_weight=signal["weight"],
         order_type="LIMIT",
-        limit_price=float(px),
-        stop_loss=float(stop),
-        take_profit=pick["target"],
+        limit_price=px,
+        stop_loss=stop,
+        take_profit=target,
         horizon_days=signal["hold"],
         confidence=0.5,
         rationale=(
@@ -268,8 +284,18 @@ def check(ctx, account, entry: Entry, pf, *, stance, trade_block=None):
     today = now.astimezone(MARKET_TZ[market]).date()
     risk = ctx.settings.risk
     limits = risk.model_copy(update={"max_positions": min(2, risk.max_positions)})
+    start, end = xledger.day_bounds(today, market)
     if not entry.valid(ctx, account):
         trade_block = "정책 변경, 매수 중지 또는 마감"
+    elif ctx.conn.execute(
+        "SELECT 1 FROM orders o WHERE o.account_id=? AND o.market=? AND o.ticker=? "
+        "AND o.asset='stock' AND o.side='SELL' AND o.origin='stop' "
+        "AND ((o.created_at>=? AND o.created_at<? AND o.status IN (?,?,?,'filled')) "
+        "OR EXISTS(SELECT 1 FROM fills f WHERE f.order_id=o.id AND f.filled_at>=? "
+        "AND f.filled_at<?)) LIMIT 1",
+        (account.id, market, ticker, start, end, *OPEN_STATUSES, start, end),
+    ).fetchone():
+        trade_block = "당일 손절·만기 청산 종목 재진입 금지"
     elif ticker in pf.hedge_tickers:
         trade_block = "헤지·현금 운용 상품"
     elif strategy_lots.managed(
@@ -311,7 +337,6 @@ def check(ctx, account, entry: Entry, pf, *, stance, trade_block=None):
 def recheck(ctx, approval, order):
     """마감·선택·신호·호가·잔고·수량 상한을 검증한다. 승인 시 지정가·수량은 바꾸지 않는다."""
     from trader.features.spot import executor, stance
-    from trader.kernel.execution import ledger as xledger
 
     market = order["market"]
     ticker = order["ticker"]
@@ -364,4 +389,40 @@ def recheck(ctx, approval, order):
     verdict = check(ctx, account, entry, pf, stance=st)
     if not verdict.approved or verdict.adjusted_qty < qty:
         return "전략 승인 재검사 거부: " + " · ".join(verdict.reasons)
+    return None
+
+
+def expiry_guard(ctx, account, market, ticker, qty, key):
+    """단순 만기에는 승인·일시정지·거래시간을 적용하고 실제 남은 수량을 확인한다."""
+    from trader.features.spot import executor
+
+    now = ctx.now()
+    today = now.astimezone(MARKET_TZ[market]).date()
+    if (
+        not account
+        or market not in account.markets
+        or not closing(market, now)
+        or ctx.dry_run
+        or ctx.paused(ctx.conn)
+        or (ctx.holiday_fn and ctx.holiday_fn(market, today))
+    ):
+        return "만기 청산 시간 또는 계좌 설정 변경"
+    lot = strategy_lots.current(
+        ctx.conn, account.id, market, ticker, registered_at=getattr(account, "registered_at", None)
+    )
+    if (
+        not lot
+        or lot.qty < qty
+        or lot.triggered_day
+        or not key
+        or not key.endswith(f"|{today.isoformat()}|expiry-{lot.order_id}")
+        or xledger.open_orders_today(ctx.conn, account.id, ticker, "SELL", today, market=market)
+    ):
+        return "전략 잔량·손절·미결 매도 변경"
+    positions, _ = executor._balance(ctx.brokers[account.id], market)
+    scalp = ctx.ports.get("scalp")
+    legs = scalp.open_legs(ctx.state, market, today) if scalp else {}
+    available = sum(pos.qty for pos in positions if pos.ticker == ticker)
+    if available - legs.get((account.id, ticker), 0) < qty:
+        return "만기 청산 가능 잔고 부족"
     return None

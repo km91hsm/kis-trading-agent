@@ -286,3 +286,11 @@ def test_auto_without_extra_limits_matches_every_direct_variant(conn, record):
                     direct = port.strategy_signal(conn, "KR", KR_NOW, variant, open_day)
                     assert auto["allocation_reason"] and direct["allocation_reason"] == ""
                     assert auto | {"allocation_reason": ""} == direct
+
+
+def test_after_reload_check_against_current_settings(conn, record, settings):
+    port = record()
+    new = settings.model_copy(deep=True)
+    new.risk.stop_loss_pct = -0.06
+    assert port.strategy_signal(conn, "KR", KR_NOW, "auto-5-pass", open_day, new) is None
+    assert port.strategy_bar(conn, "KR", KR_NOW, "6", open_day, new) is None

@@ -93,6 +93,7 @@ def insert_order(
     asset: str = "stock",
     commit: bool = True,
     origin: str | None = None,
+    exec_key: str | None = None,
 ) -> int:
     """amount 는 가능금액 차감용 주문금액(시장가는 판정 때 현재가 × 수량). 없으면 qty × price.
     `commit=False` 는 호출자가 연 트랜잭션 안에서 쓴다(중간 commit 이 원자성을 깨지 않게).
@@ -126,6 +127,12 @@ def insert_order(
             origin,
         ),
     )
+    if exec_key and status in ("accepted", "unknown"):
+        # 주문과 실행 키 연결은 같은 트랜잭션에 둔다. 예약 후처리 중 종료돼도 추적 가능하다.
+        conn.execute(
+            "UPDATE exec_locks SET order_id=? WHERE key=? AND order_id IS NULL",
+            (cur.lastrowid, exec_key),
+        )
     if commit:
         conn.commit()
     return int(cur.lastrowid)

@@ -312,6 +312,7 @@ class EvaluationPort(Protocol):
     def strategy_signal(
         self, conn: sqlite3.Connection, market: str, now: datetime, variant: str,
         holiday_fn: Callable[[str, date], bool],
+        settings: Any | None = None,
     ) -> dict | None:
         """장전에 확정된 오늘의 신호. 누락·실패 시 None."""
         ...
@@ -319,6 +320,7 @@ class EvaluationPort(Protocol):
     def strategy_bar(
         self, conn: sqlite3.Connection, market: str, now: datetime, ticker: str,
         holiday_fn: Callable[[str, date], bool],
+        settings: Any | None = None,
     ) -> dict | None:
         """보유 전략의 손절 확인용 직전 완성 일봉."""
         ...

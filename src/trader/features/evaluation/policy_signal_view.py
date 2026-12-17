@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 
 from trader.features.evaluation import policy_ai, policy_sim, policy_trial
 from trader.features.evaluation.policy_signal import HORIZONS
+from trader.features.ingest import api as ingest
 from trader.kernel.config import market_hours
 from trader.kernel.config.time import MARKET_TZ
 
@@ -123,6 +124,9 @@ def strategy_signal(conn, settings, market, now, variant, holiday_fn):
     frame["final"] = final
 
     ranked = {p["ticker"]: p for p in final if p["horizon"] == s.horizon}
+    exchanges = (
+        {item.symbol: item.exchange for item in ingest.load_universe().us} if market == "US" else {}
+    )
     picks = []
     for ticker in policy_sim._picks(s, frame, recovering=0):
         bar, pick = frame["bars"][ticker], ranked[ticker]
@@ -138,6 +142,7 @@ def strategy_signal(conn, settings, market, now, variant, holiday_fn):
         picks.append(
             {
                 "ticker": ticker,
+                **({"exchange": exchanges[ticker]} if ticker in exchanges else {}),
                 "close": float(bar["close"]),
                 "atr": float(bar["atr"]),
                 "target": pick["target"],
@@ -157,11 +162,21 @@ def strategy_signal(conn, settings, market, now, variant, holiday_fn):
     }
 
 
-def strategy_bar(conn, settings, market, now, ticker, holiday_fn):
+def strategy_bar(conn, settings, market, now, ticker, holiday_fn, latest_row=None):
     """장전 선점 때 저장된 종가는 신규 매수 차단·AI 실패 시에도 보유 판단에 쓴다."""
     snapshot = _snapshot(conn, settings, market, now, holiday_fn)
     if not snapshot:
-        return None
+        # 평가 중지·장전 작업 누락 중에도 보유분의 종가 보호를 유지한다.
+        if not latest_row:
+            return None
+        day = policy_trial.previous(market, now, holiday_fn)
+        row = latest_row(ticker, market, day)
+        if not row or row.get("date") != day.isoformat():
+            return None
+        close, volume = float(row["close"]), float(row["volume"])
+        if not (0 < close < math.inf and 0 < volume < math.inf):
+            return None
+        return {"day": day.isoformat(), "close": close}
     _, frame, _ = snapshot
     bar = frame["bars"].get(ticker)
     if not bar or not _tradable(bar):

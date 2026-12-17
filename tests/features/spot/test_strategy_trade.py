@@ -234,7 +234,7 @@ def test_daily_auto_from_saved_debate_to_monitor(
 ):
     from tests.features.evaluation.test_policy_signal_view import KR_PRE, US_PRE
     from tests.features.spot.test_jobs import _monitor_deps, _MonitorPort
-    from trader.features.spot import jobs, ledger, strategy
+    from trader.features.spot import jobs, strategy
 
     account = make_account("paper-main", "paper", "auto", markets=["KR", "US"])
     ctx = _ctx(ports, settings, conn, accounts=[account])
@@ -269,8 +269,10 @@ def test_daily_auto_from_saved_debate_to_monitor(
 
     quotes = SimpleNamespace(get_price_kr=quote, get_price_us=quote)
     if market == "US":
-        for ticker in ("6", "7"):
-            ledger.upsert_ticker_exchange(conn, market, ticker, "NAS")
+        from trader.features.ingest import api as ingest
+
+        symbols = [SimpleNamespace(symbol=t, exchange="NAS") for t in ("6", "7")]
+        monkeypatch.setattr(ingest, "load_universe", lambda: SimpleNamespace(us=symbols))
     account_port = _MonitorPort([account], ctx.brokers, quotes)
     monkeypatch.setattr(account_port, "holiday_fn", lambda: lambda m, d: False)
     deps = _monitor_deps(settings, account_port, now)
@@ -345,3 +347,50 @@ def test_hard_stop_enabled_after_claim_is_respected(env, monkeypatch):
     env.run()
     assert not env.broker.orders
     assert not env.conn.execute("SELECT 1 FROM spot_strategy_lots").fetchone()
+
+
+def test_accepted_lot_linked_before_optional_post_order_bind(env, monkeypatch):
+    from trader.kernel.execution.idem import ExecKeyStore
+
+    def broken(*a, **kw):
+        raise RuntimeError("접수 후 보조 기록 실패")
+
+    monkeypatch.setattr(ExecKeyStore, "bind", broken)
+    env.run()
+    assert len(env.broker.orders) == 1
+    assert env.conn.execute(
+        "SELECT 1 FROM spot_strategy_lots s JOIN orders o ON o.id=s.order_id "
+        "WHERE o.status='accepted'"
+    ).fetchone()
+
+
+@pytest.mark.parametrize("status", ["unknown", "filled", "partial"])
+def test_prevent_same_day_reentry_after_exit(env, status):
+    from tests.features.spot.test_strategy_lots import _fill, _order
+
+    oid = _order(env.conn, side="SELL", at=T0)
+    env.conn.execute("UPDATE orders SET origin='stop',status=? WHERE id=?", (status, oid))
+    if status != "unknown":
+        _fill(env.conn, oid, 10 if status == "filled" else 3, at=T0, price=50000)
+    env.conn.commit()
+    env.run()
+    assert not env.broker.orders
+
+
+def test_disabled_trial_can_still_read_exact_previous_close(env, monkeypatch):
+    from trader.features.evaluation.ports import EvaluationPortImpl
+
+    e = env
+    e.ctx.settings.policy_trial.enabled = False
+    row = {"date": "2026-10-08", "close": 48100, "volume": 230}
+    port = EvaluationPortImpl(e.ctx.settings)
+    monkeypatch.setattr(port, "_latest_row", lambda *a: row)
+
+    def read():
+        return port.strategy_bar(e.conn, "KR", NOW, TICKER, e.ctx.holiday_fn)
+
+    assert read() == {"day": "2026-10-08", "close": 48100}
+    row["volume"] = 0
+    assert read() is None
+    row.update(date="2026-10-07", volume=310)
+    assert read() is None

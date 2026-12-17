@@ -52,6 +52,8 @@ def summary_of(conn: sqlite3.Connection, approval: dict) -> str:
     did = approval.get("decision_id")
     if not did:
         order = approval.get("order") or {}
+        if order.get("order_stage") == strategy_trade.EXPIRY:
+            return "신규 전략 보유 기간 만기 · 정규장 마감 전 보유 수량 재확인 후 매도"
         if order.get("order_stage") != strategy_trade.STAGE:
             return NO_REASON
         row = conn.execute(

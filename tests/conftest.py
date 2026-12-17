@@ -14,6 +14,21 @@ def secret_env_names() -> set[str]:
 
 
 @pytest.fixture(autouse=True)
+def _isolate_default_claude_usage(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """개인 상태줄 사용률로 합성 세션이 감속되지 않게 기본 관측 파일만 격리한다."""
+    from trader.kernel.config import LlmSettings
+    from trader.kernel.session import usage
+
+    default = LlmSettings.model_fields["usage_file"].default
+    original = usage.usage_file
+    monkeypatch.setattr(
+        usage,
+        "usage_file",
+        lambda path: tmp_path / "rate_limits.json" if path == default else original(path),
+    )
+
+
+@pytest.fixture(autouse=True)
 def _no_real_codex_usage_read(monkeypatch: pytest.MonkeyPatch) -> None:
     """새 연구 시작 때 Codex 사용률을 읽는 훅이 실제 `codex` 를 실행하지 않게(관측 없음 = 허용).
     사용률 판정을 시험하는 테스트는 같은 훅을 다시 덮어쓴다."""

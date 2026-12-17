@@ -780,6 +780,11 @@ def execute(
             has_decision_row=False, idem="stage",
         )
         exec_tag = ranked_entry.token
+    if origin.origin == "stop" and (exec_tag or "").startswith("expiry-"):
+        origin = replace(
+            origin, risk_stage="45_risk_expiry", order_stage=strategy_trade.EXPIRY,
+            has_decision_row=False,
+        )
     if decision_id is None and origin.has_decision_row and exec_tag != "strategy_exit":
         decision_id = spot_ledger.decision_id(ctx.conn, date, market, decision.ticker)
     port = ctx.ports.get("regime")
@@ -1015,6 +1020,7 @@ def _execute_account(
     멱등 → 수량 상한 → 실행 키 → 판정 기록 → 계획 → 승인 요청/주문(코어). 반환은 results 항목
     하나. `rl`(evaluation 포트, Sizer) 이 있으면 모의 계좌만 RL 사이저 제안으로 비중을 본다."""
     is_stop_loss = origin.origin == "stop"
+    expiry = origin.order_stage == strategy_trade.EXPIRY
     is_hedge = origin.origin in ("hedge", "park")
     ordinary_buy = (
         decision.action in ("BUY", "ADD")
@@ -1027,6 +1033,7 @@ def _execute_account(
     risk_exit = (
         decision.action == "SELL"
         and origin.origin in ("stop", "scalp")
+        and not expiry
         and not (mode == "approve" and not is_stop_loss)
     )
     policy = ExecPolicy(
@@ -1172,7 +1179,7 @@ def _execute_account(
             origin.order_stage,
             decision.ticker,
             date,
-            is_stop_loss=is_stop_loss,
+            is_stop_loss=is_stop_loss and not expiry,
             qty=int(verdict.adjusted_qty or 0),
             tag=exec_tag,
         )
@@ -1265,7 +1272,22 @@ def _execute_account(
             if key is not None:
                 deps.idem.release(key)
             return {**entry, "approved": False, "qty": 0, "reasons": ["전송 전 정책 변경"]}
-    if policy.mode == "approve" and not is_stop_loss:
+    if expiry:
+        try:
+            reason = strategy_trade.expiry_guard(
+                ctx, account, market, decision.ticker, intent.qty, key
+            )
+            if ctx.policy(ctx.conn, account)[0] != mode:
+                reason = "만기 청산 전 모드 변경"
+        except BaseException:
+            if key:
+                deps.idem.release(key)
+            raise
+        if reason:
+            if key:
+                deps.idem.release(key)
+            return {**entry, "approved": False, "qty": 0, "reasons": [reason]}
+    if policy.mode == "approve" and (not is_stop_loss or expiry):
         try:
             entry["approval_id"] = core.request_approval(
                 deps, intent, env=account.env, reasons=verdict.reasons,
@@ -1374,6 +1396,16 @@ def _approval_recheck(ctx: ExecContext) -> Callable[[dict, dict], str | KeepPend
     재검사한다. 수량은 다시 계산하지 않는다."""
 
     def recheck(a: dict, order: dict) -> str | KeepPending | None:
+        if order.get("order_stage") == strategy_trade.EXPIRY:
+            try:
+                if order.get("side") != "SELL" or order.get("origin") != "stop":
+                    return "만기 승인 방향 불일치"
+                return strategy_trade.expiry_guard(
+                    ctx, _account(ctx, a["account_id"]), order["market"], order["ticker"],
+                    int(order["qty"]), order.get("exec_key"),
+                )
+            except Exception as exc:
+                return KeepPending(f"만기 재검사 실패 {type(exc).__name__}")
         if order.get("order_stage") == strategy_trade.STAGE:
             try:
                 return strategy_trade.recheck(ctx, a, order)

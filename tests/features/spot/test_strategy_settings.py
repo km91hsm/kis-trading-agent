@@ -207,6 +207,9 @@ def test_pending_and_claimed_but_not_recorded_approval_block_switch(client, conn
     assert client.patch(URL, json=BODY, headers=AUTH).status_code == 409
     ledger.decide_approval(conn, aid, "approved", decided_at=NOW.isoformat())
     assert client.patch(URL, json=BODY, headers=AUTH).status_code == 409
+    lock.mark_sent(key, sent_at=NOW.isoformat())
+    assert ledger.decide_approval(conn, aid, "failed", expect="approved")
+    assert client.patch(URL, json=BODY, headers=AUTH).status_code == 409
     assert client.patch(PATH + "/demo/US", json=BODY, headers=AUTH).status_code == 200
     assert control.get_flag(conn, KEY) is None
 

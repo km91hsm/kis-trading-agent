@@ -26,3 +26,13 @@ def test_autouse_fixture_isolates_global_daemon_lock(tmp_path_factory):
     assert path.parent == Path(os.environ["TRADER_GLOBAL_LOCK_DIR"])
     assert not path.is_relative_to(Path.home() / ".trader")
     assert path.is_relative_to(tmp_path_factory.getbasetemp())
+
+
+def test_default_usage_file_is_isolated(tmp_path, tmp_path_factory):
+    from trader.kernel.config import LlmSettings
+    from trader.kernel.session import usage
+
+    file = usage.usage_file(LlmSettings().usage_file)
+    assert file is None or file.is_relative_to(tmp_path_factory.getbasetemp())
+    custom = tmp_path / "fake-rate-limits.json"
+    assert usage.usage_file(str(custom)) == custom

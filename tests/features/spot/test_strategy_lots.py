@@ -133,7 +133,7 @@ def _ctx(conn, settings, *, price=101, qty=10, bar=None, mode="auto", paused=Fal
         cash={market: Cash(currency=currency, total=Decimal(10000), available=Decimal(10000))},
     )
     ev = SimpleNamespace(
-        strategy_bar=lambda conn, market, now, ticker, holiday_fn: bar,
+        strategy_bar=lambda conn, market, now, ticker, holiday_fn, settings: bar,
         update_breaker=lambda *args, **kw: None,
     )
     ex = executor.ExecContext(
@@ -322,3 +322,19 @@ def test_us_expiry_counts_local_holidays_and_honors_early_close(conn, settings):
     assert monitor.monitor_once(ctx, market="US", today=date(2026, 11, 27))["stop_loss_orders"] == 1
     order = ctx.exec.brokers[ACCT].orders[0]
     assert order.side == "SELL" and order.order_type == "LIMIT" and order.exchange == "NAS"
+
+
+@pytest.mark.parametrize("mode,paused", [("auto", True), ("approve", False)])
+def test_pure_expiry_honors_pause_and_approval(conn, settings, mode, paused):
+    _open(conn)
+    ctx = _ctx(conn, settings, mode=mode, paused=paused)
+    ctx.exec.market_client = ctx.market_client
+    assert not _tick(ctx, 7)
+    assert not ctx.exec.brokers[ACCT].orders
+    pending = ledger.pending_approvals(conn)
+    if paused:
+        assert not pending
+    else:
+        assert len(pending) == 1
+        assert executor.approve(ctx.exec, pending[0]["id"])["ok"]
+        assert len(ctx.exec.brokers[ACCT].orders) == 1

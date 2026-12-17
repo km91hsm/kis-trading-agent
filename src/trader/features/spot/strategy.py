@@ -98,16 +98,16 @@ def blocker(conn: sqlite3.Connection, account_id: str, market: str, now: datetim
         "upper(json_extract(a.order_json,'$.market')) END AS market "
         "FROM approvals a LEFT JOIN exec_locks k ON k.approval_id=a.id "
         "WHERE a.account_id=? AND COALESCE(a.origin,'llm') IN ('llm','rebalance','reprice') "
-        "AND (a.status='pending' OR (a.status='approved' AND k.key IS NOT NULL "
-        "AND k.order_id IS NULL))",
+        "AND (a.status='pending' OR (k.key IS NOT NULL AND k.order_id IS NULL "
+        "AND (a.status='approved' OR k.sent_at IS NOT NULL)))",
         (account_id,),
     )
     if any(row["market"] not in ("KR", "US") or row["market"] == market for row in approvals):
         return "승인 대기 또는 집행 중인 주문이 있습니다. 처리가 끝난 뒤 변경하세요."
     if conn.execute(
         "SELECT 1 FROM buy_reservations r JOIN exec_locks k ON k.key=r.key "
-        "WHERE r.account_id=? AND r.market=? AND k.order_id IS NULL AND k.approval_id IS NULL "
-        "AND (k.sent_at IS NOT NULL OR k.created_at>=?) LIMIT 1",
+        "WHERE r.account_id=? AND r.market=? AND k.order_id IS NULL "
+        "AND (k.sent_at IS NOT NULL OR (k.approval_id IS NULL AND k.created_at>=?)) LIMIT 1",
         (account_id, market, (now - EXEC_KEY_STALE).isoformat()),
     ).fetchone():
         return "매수 주문을 처리하고 있습니다. 결과를 확인한 뒤 변경하세요."
