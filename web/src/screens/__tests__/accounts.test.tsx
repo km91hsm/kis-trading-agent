@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { Accounts } from "../accounts/Accounts.tsx";
 import { tokenStore } from "../../lib/api";
 import { clearResourceCache } from "../../lib/cache";
-import { setEventsClient, type EventsClient } from "../../lib/sse";
+import { setEventsClient, type EventsCallback, type EventsClient, type EventSnapshot } from "../../lib/sse";
 import { installFakeFetch, type FakeFetch } from "../../test/fakeFetch";
 import { flush, render } from "../../test/render";
 import { fixtureAccounts, fixtureFoSummary, fixtureOverview } from "../../test/fixtures/accounts";
@@ -59,6 +59,82 @@ const bodyOf = (c: { init?: RequestInit }) => JSON.parse(String(c.init!.body));
 const dialog = () => document.querySelector('[role="dialog"]') as HTMLElement;
 
 describe("계좌·보유 통합 화면", () => {
+  test("환경·통화별 전체 손익을 펼치면 보유분과 누적 실현분을 확인할 수 있다", async () => {
+    const { paper, real } = fixtureOverview().by_env;
+    await mount(routes({ "GET /api/accounts/overview": fixtureOverview({ by_env: {
+      paper: {
+        ...paper,
+        krw: { ...paper.krw, unrealized_pnl: "3000", total_pnl: "-700" },
+        usd: { ...paper.usd, unrealized_pnl: "-2.75", total_pnl: null },
+      },
+      real: { ...real, krw: { ...real.krw, unrealized_pnl: 0, total_pnl: "0" } },
+    } }) }));
+    const kpi = (env: string, currency: string) =>
+      section("overview").querySelector(`[data-overview-env="${env}"] [data-kpi="${currency}"]`)!;
+    const krw = kpi("paper", "krw");
+    expect(krw.textContent).toContain("당일 손익 +120,000원");
+    const details = krw.querySelector("details");
+    expect(details?.open).toBe(false);
+    const summary = details!.querySelector("summary")!;
+    expect(summary.textContent).toBe("전체 손익 -700원");
+    summary.click();
+    expect(details!.open).toBe(true);
+    expect(details!.textContent).toContain("보유 평가손익 +3,000원");
+    expect(details!.textContent).toContain("누적 실현손익 -3,700원");
+    const usd = kpi("paper", "usd").querySelector("details")!;
+    expect(usd.open).toBe(false);
+    expect(usd.querySelector("summary")!.textContent).toBe("전체 손익 —");
+    usd.querySelector("summary")!.click();
+    expect(usd.textContent).toContain("보유 평가손익 -$2.75");
+    expect(usd.textContent).toContain("누적 실현손익 —");
+    expect(kpi("real", "krw").textContent).toContain("누적 실현손익 0원");
+    expect(kpi("real", "usd").textContent).toContain("전체 손익 —");
+    summary.click();
+    expect(details!.open).toBe(false);
+  });
+
+  test("계좌 표의 전체 손익은 시장별로 펼쳐지며 옛 응답은 미확인으로 남는다", async () => {
+    const [paper, real] = fixtureAccounts();
+    await mount(routes({ "GET /api/accounts": [
+      { ...paper, pnl_by_market: {
+        KR: { unrealized_pnl: 0, total_pnl: "2300" },
+        US: { unrealized_pnl: "18.126", total_pnl: "20.131" },
+      } },
+      { ...real, markets: ["US"], currency: "USD" },
+    ] }));
+    const table = section("overview").querySelector("table")!;
+    const headings = Array.from(table.tHead!.rows[0].cells, (c) => c.textContent);
+    const total = headings.indexOf("전체 손익");
+    expect(headings[total - 1]).toBe("당일 손익");
+    expect(headings).not.toContain("보유 평가손익");
+    const [mixed, legacy] = Array.from(table.tBodies[0].rows);
+    const [kr, us] = Array.from(mixed.cells[total].querySelectorAll("details"));
+    expect(kr.querySelector("summary")!.textContent).toBe("KR +2,300원");
+    expect(us.querySelector("summary")!.textContent).toBe("US +$20.13");
+    us.querySelector("summary")!.click();
+    expect(us.open).toBe(true);
+    expect(kr.open).toBe(false);
+    expect(us.textContent).toContain("보유 평가손익 +$18.13");
+    expect(us.textContent).toContain("누적 실현손익 +$2.01");
+    expect(legacy.cells[total].textContent).toBe("—");
+  });
+
+  test.each(["positions", "orders"] as const)("%s 갱신 시 합계와 계좌 행 모두 최신 자료를 읽는다", async (key) => {
+    const listeners = new Set<EventsCallback>();
+    setEventsClient({ ...stub, subscribe(cb) { listeners.add(cb); return () => listeners.delete(cb); } });
+    let nav = "12001";
+    const { paper } = fixtureOverview().by_env;
+    await mount(routes({
+      "GET /api/accounts": () => [{ ...fixtureAccounts()[0], nav }],
+      "GET /api/accounts/overview": () => fixtureOverview({ by_env: { paper: { ...paper, krw: { ...paper.krw, nav } } } }),
+    }));
+    nav = "12002";
+    act(() => listeners.forEach((cb) => cb([key], {} as EventSnapshot)));
+    await flush();
+    expect(section("overview").querySelector('[data-kpi="krw"]')!.textContent).toContain("12,002원");
+    expect(section("overview").querySelector("tbody")!.textContent).toContain("12,002원");
+  });
+
   test("paused 면 모드 옆 「(전체 일시정지로 신규 진입·판단 매도·승인 중지, 위험 청산 계속)」, 아니면 없음", async () => {
     await mount(routes({ "GET /api/accounts": fixtureAccounts().map((a) => ({ ...a, paused: true })) }));
     expect(document.body.textContent).toContain("(전체 일시정지로 신규 진입·판단 매도·승인 중지, 위험 청산 계속)");

@@ -18,9 +18,17 @@ class SaveTickerCfg(BaseModel):
 
     dir: str | None = "state/external/saveticker"
     collect: bool = True
+    analyze_reports: bool = False
     retention_days: int = Field(30, ge=3, le=365)
 
 
+class ReportSchedule(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    interval_s: int = Field(300, ge=60)
+
+
+REPORT_SCHEDULE = Section("schedule", "saveticker_reports", ReportSchedule, ReportSchedule)
 SECTION = Section("sources", "saveticker", SaveTickerCfg, SaveTickerCfg)
 
 

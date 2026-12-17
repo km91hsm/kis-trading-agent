@@ -7,8 +7,8 @@ from trader.kernel.registry.types import Feature, Port
 
 
 def _feat(fid, *ports):
-    # 첫 기능 "a" 가 v2·v3·v6·v9~v14·v16을 채워 커널 모듈(v4·v5·v7·v8·v15·v17·v18)과 연속되게 한다.
-    versions = (2, 3, 6, *range(9, 15), 16, 19)
+    # 첫 기능 "a" 가 기능 소유 버전 자리를 채워 커널 모듈과 연속되게 한다.
+    versions = (2, 3, 6, *range(9, 15), 16, 19, 23, 24)
     migs = tuple(Migration(v, f"a{v}") for v in versions) if fid == "a" else ()
     return Feature(id=fid, tier="service", ports=tuple(ports), migrations=migs)
 

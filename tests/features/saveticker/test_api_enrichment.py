@@ -517,3 +517,85 @@ def test_distinct_source_ids_keep_their_bodies_links_and_ledger_rows(tmp_path):
         ("https://www.saveticker.com/news#" + old.id, "첫 본문"),
         ("https://www.saveticker.com/news#" + two["id"], "둘째 본문"),
     }
+
+
+def test_news_oversize_receipt_retries_and_recovers_with_complete_body(tmp_path):
+    client = native.NativeSession(tmp_path)
+    for oversized in (True, False):
+        job = send(client, "api_begin", stream="news_all")
+        row = {"id": "news_one", "title": "합성 기사", "source": "save-pick"}
+        base = response(job["request"]["url"], {"news_list": [row]})
+        prepared = send(
+            client, "api_prepare", stream="news_all", job_id=job["job_id"], response=base
+        )
+        child = prepared["requests"][0]["request"]["url"]
+        detail = (
+            {"url": child, "error": "api_response_too_large"}
+            if oversized
+            else response(child, {**row, "content": "완전히 수신한 본문"})
+        )
+        saved = send(
+            client,
+            "api_snapshot",
+            stream="news_all",
+            job_id=job["job_id"],
+            response=base,
+            details=[detail],
+        )
+        assert saved["ok"]
+        payload = (tmp_path / "data/latest/news_all.json").read_text(encoding="utf-8")
+        item = json.loads(payload)["items"][0]
+        assert (item["detail_status"], item["body"]) == (
+            ("body_too_large", "") if oversized else ("ok", "완전히 수신한 본문")
+        )
+
+
+def test_previous_complete_body_does_not_hide_a_later_size_limit(tmp_path):
+    from trader.features.saveticker.store import Store
+
+    store = Store(tmp_path)
+    stamp = datetime.now(UTC)
+    item = jsonfeed.news_item({"title": "합성 기사", "source": "save-pick"})
+    complete = item.model_copy(update={"body": "이전 판본", "detail_status": "ok"})
+    partial = item.model_copy(update={"detail_status": "body_too_large"})
+
+    def save(value, at):
+        store.save(
+            Capture(
+                stream="news_all",
+                page_url="https://www.saveticker.com/news",
+                observed_at=at,
+                items=[value],
+            )
+        )
+
+    save(complete, stamp - timedelta(seconds=2))
+    assert store.reuse_news_details([partial], asof=stamp)[0] == partial
+    save(partial, stamp - timedelta(seconds=1))
+    assert store.reuse_news_details([item], asof=stamp)[0].body == ""
+
+
+def test_oversized_head_articles_do_not_block_other_article_details(tmp_path):
+    client = native.NativeSession(tmp_path)
+    rows = [
+        {"id": ident, "title": ident, "source": "save-pick"} for ident in ("one", "two", "three")
+    ]
+    attempts = []
+    for _ in range(4):
+        job = send(client, "api_begin", stream="news_all")
+        base = response(job["request"]["url"], {"news_list": rows})
+        prepared = send(
+            client, "api_prepare", stream="news_all", job_id=job["job_id"], response=base
+        )
+        urls = [child["request"]["url"] for child in prepared["requests"]]
+        attempts.append([url.split("=")[-1] for url in urls])
+        assert send(
+            client,
+            "api_snapshot",
+            stream="news_all",
+            job_id=job["job_id"],
+            response=base,
+            details=[{"url": url, "error": "api_response_too_large"} for url in urls],
+        )["ok"]
+    assert attempts[0] == ["one", "two"] and attempts[1][0] == "three"
+    assert all(sum(ident in batch for batch in attempts) >= 2 for ident in ("one", "two", "three"))

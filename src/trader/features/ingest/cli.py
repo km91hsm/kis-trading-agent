@@ -66,3 +66,50 @@ def collect(
     for e in errors:
         typer.echo(f"  - {e}")
     typer.echo(f"오류 절 {len(errors)}건")
+
+
+@ingest_app.command("news-fulltext")
+@config_errors
+def news_fulltext(
+    action: str = typer.Argument("status", help="status, collect 또는 analyze"),
+    since: str | None = typer.Option(None, "--from", help="신규 기사 최초 수신 시각(시간대 포함)"),
+):
+    """기사 전문 처리 상태를 조회하거나 본문 수집·분석 한 배치를 실행한다."""
+    from contextlib import closing
+
+    from pydantic import AwareDatetime, TypeAdapter
+
+    from trader.features.ingest import fulltext
+    from trader.features.ingest.news_analysis_store import news_analysis_status
+    from trader.features.saveticker.api import resolve_dir
+
+    if action not in {"status", "collect", "analyze"}:
+        raise typer.BadParameter("status, collect, analyze 중 하나를 선택하세요")
+    runtime = boot(settings=True, conn=action != "status")
+    start = (
+        TypeAdapter(AwareDatetime).validate_python(since)
+        if since
+        else load_sources(registry=runtime.registry).news.fulltext_from
+    )
+    if start is None:
+        typer.echo(json.dumps({"enabled": False}))
+        return
+    if action == "status":
+        result = news_analysis_status(fulltext.analysis_root(), since=start)
+    else:
+        with closing(runtime.conn) as conn:
+            if action == "collect":
+                cfg = load_saveticker_cfg(registry=runtime.registry)
+                now = datetime.now(UTC)
+                result = fulltext.sync_news(
+                    conn,
+                    since=start,
+                    now=now,
+                    capture_root=resolve_dir(cfg.dir) if cfg.collect else None,
+                )
+                result["articles"] = fulltext.fetch_waiting(conn, since=start, now=now)
+            else:
+                result = fulltext.process_batch(conn, since=start, settings=runtime.settings)
+    typer.echo(json.dumps(result, ensure_ascii=False))
+    if result.get("status") == "failed":
+        raise typer.Exit(1)

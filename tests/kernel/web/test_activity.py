@@ -1,6 +1,7 @@
 """합성 원장으로 작업의 범위·시간·중단 분류와 읽기 전용 조회를 검증한다."""
 
 import json
+import os
 from datetime import timedelta
 
 import pytest
@@ -9,8 +10,10 @@ from tests.kernel.web.conftest import NOW, ledger_deps, make_client
 
 
 def _run(conn, *, kind="analyze", market="US", status="error", start=-60, end=-50,
-         error="타임아웃", params=None):
+         error="타임아웃", params=None, retry_of=None):
     result = None if params is None else json.dumps({"params": params})
+    if retry_of is not None:
+        result = json.dumps({"retry_of_run_id": retry_of, "retry_mode": "claude_only"})
     return conn.execute(
         "INSERT INTO runs(kind,market,started_at,finished_at,status,error,result_json) "
         "VALUES (?,?,?,?,?,?,?)",
@@ -91,6 +94,48 @@ def test_runs_unknown_scope_stays_unconfirmed_even_after_same_market_success(pro
     conn.close()
 
 
+def test_only_explicit_retry_confirms_its_own_scope_less_failure(project):
+    deps = ledger_deps(project)
+    conn = deps.conn_factory()
+    failed = _run(conn)
+    independent = _run(conn)
+    # 원장은 초 단위라 첫 종료와 다음 시작 시각이 같을 수 있다.
+    retry = _run(conn, status="ok", start=-50, end=-45, error=None, retry_of=failed)
+    conn.commit()
+    client = make_client(deps)
+    rows = {row["id"]: row for row in client.get("/api/runs").json()}
+    assert rows[failed]["outcome"] == "followed_by_success"
+    assert rows[failed]["followup_at"] == rows[retry]["finished_at"]
+    assert rows[failed]["followup_run_id"] == retry and rows[failed]["retry_mode"] == "claude_only"
+    assert rows[failed]["status"] == "error" and rows[failed]["error"] == "타임아웃"
+    assert rows[independent]["outcome"] == "failed" and not rows[independent]["scope_confirmed"]
+    counts = client.get("/api/jobs/activity").json()["recent_errors"]
+    assert counts == {
+        "total": 2, "failed": 1, "interrupted": 0,
+        "followed_by_success": 1, "interval_failures": {},
+    }
+    conn.close()
+
+
+@pytest.mark.parametrize("change", [
+    {"kind": "screen"}, {"market": "KR"}, {"status": "error"}, {"status": "skipped"},
+    {"status": "running"}, {"end": None}, {"start": -51}, {"end": -55},
+    {"retry_of": "1"}, {"retry_of": True},
+])
+def test_invalid_retry_link_does_not_clear_failure(project, change):
+    deps = ledger_deps(project)
+    conn = deps.conn_factory()
+    failed = _run(conn)
+    candidate = {"status": "ok", "start": -49, "end": -45, "error": None, "retry_of": failed}
+    _run(conn, **{**candidate, **change})
+    conn.commit()
+    rows = make_client(deps).get("/api/runs").json()
+    row = next(r for r in rows if r["id"] == failed)
+    assert row["outcome"] == "failed" and row["followup_at"] is None
+    assert not row.get("followup_run_id")
+    conn.close()
+
+
 def test_activity_separates_active_steps_requests_and_24h_history(project):
     deps = ledger_deps(project)
     conn = deps.conn_factory()
@@ -108,7 +153,7 @@ def test_activity_separates_active_steps_requests_and_24h_history(project):
     assert out["queued_requests"] == out["running_requests"] == 0
     assert {r["kind"] for r in out["running_runs"]} == {"scan_analyze", "analyze"}
     assert out["recent_errors"] == {"total": 3, "failed": 1, "interrupted": 1,
-                                     "followed_by_success": 1}
+                                     "followed_by_success": 1, "interval_failures": {}}
     assert conn.total_changes == before
     conn.close()
 
@@ -127,8 +172,36 @@ def test_jobs_health_describes_history_and_preserves_unconfirmed_failures(projec
                      ports={}, jobs=[], features=[])
     history = next(i for i in check_jobs(ctx) if i.key == "jobs.errors")
     assert history.level == "watch" and history.count == 6
-    assert "확인 필요 1건" in history.text and "종료 요청 중단 5건" in history.text
+    assert "후속 성공 미확인 1회" in history.text and "종료 요청 중단 5회" in history.text
     conn.close()
+
+
+@pytest.mark.parametrize("latest,warn", [("ok", False), ("error", True), ("running", False)])
+def test_interval_history_and_last_heartbeat_are_separate(project, latest, warn):
+    deps = ledger_deps(project)
+    conn = deps.conn_factory()
+    for _ in range(4):
+        _run(conn, kind="telegram_poll", market=None)
+    _run(conn, kind="analyze")
+    conn.commit()
+    conn.close()
+    (deps.state / "daemon.lock").write_text(json.dumps({"pid": os.getpid()}))
+    (deps.state / "daemon_heartbeat.json").write_text(json.dumps({
+        "pid": os.getpid(), "updated_at": NOW.isoformat(),
+        "jobs": {"telegram_poll": {"kind": "telegram_poll", "market": None,
+                                 "last_status": latest, "last_end": NOW.isoformat()}},
+    }))
+    client = make_client(deps)
+    counts = client.get("/api/jobs/activity").json()["recent_errors"]
+    assert counts["total"] == 5 and counts["followed_by_success"] == 0
+    assert counts.get("interval_failures") == {"telegram_poll": 4}
+    reasons = {r["key"]: r for r in client.get("/api/system/health?live=1").json()["reasons"]}
+    assert reasons["jobs.errors"]["level"] == "info"
+    assert "주기 작업 4회" in reasons["jobs.errors"]["text"]
+    assert ("jobs.interval_error" in reasons) == warn
+    if warn:
+        assert reasons["jobs.interval_error"]["level"] == "warn"
+        assert reasons["jobs.interval_error"]["count"] == 1
 
 
 @pytest.mark.parametrize("params", [None, {}, {"market": "US", "ticker": "AAA"},
@@ -197,7 +270,7 @@ def test_interrupted_history_remains_visible_without_raising_health_level(projec
     conn.close()
     out = make_client(deps).get("/api/system/health").json()
     reason = next(r for r in out["reasons"] if r.get("key") == "jobs.errors")
-    assert reason["level"] == "info" and "종료 요청 중단 1건" in reason["text"]
+    assert reason["level"] == "info" and "종료 요청 중단 1회" in reason["text"]
 
 
 def test_daemon_last_outcome_uses_same_shutdown_classification_without_changing_status(project):

@@ -20,6 +20,7 @@ from typing import Any
 from trader.features.ingest import api as ingest
 from trader.features.regime import regime as regime_mod
 from trader.features.regime import tools
+from trader.features.regime.inputs import proxy_candles
 from trader.features.regime.session_kinds import MARKET, agents_for_runner
 from trader.features.saveticker import api as saveticker
 from trader.kernel.config import KST, Secrets
@@ -112,13 +113,9 @@ def build_inputs(
     index: dict[str, Any] = {"symbol": inst.symbol if inst else None, "closes": []}
     if inst is not None and market_client is not None:
         try:
-            candles = (
-                market_client.get_daily_us(inst.symbol, inst.exchange or "AMS", days=INDEX_CANDLES)
-                if market == "US"
-                else market_client.get_daily_kr(inst.symbol, days=INDEX_CANDLES)
-            )
-            cutoff = asof.date()
-            rows = [c for c in candles if c.date <= cutoff]
+            rows = proxy_candles(
+                market_client, market, cfg, now=asof, days=INDEX_CANDLES + 1
+            )[-INDEX_CANDLES:]
             index["closes"] = [{"date": c.date.isoformat(), "close": str(c.close)} for c in rows]
             if rows:
                 index["high_60"] = str(max(c.high for c in rows))
@@ -171,6 +168,14 @@ def build_inputs(
         macro_news = [
             i for i in items if not (i.get("published_at") and str(i["published_at"]) > cutoff_iso)
         ][:MACRO_NEWS_ITEMS]
+        if sources_cfg and sources_cfg.news.fulltext_from is not None:
+            try:
+                ingest.observe_collected(
+                    macro_news, market=market, since=sources_cfg.news.fulltext_from,
+                    asof=now(), conn=conn,
+                )
+            except Exception as exc:  # noqa: BLE001 - 원문 분석 대기열은 기존 시장 뉴스와 격리
+                errors["news_evidence"] = f"기사 전문 분석 대기열 등록 실패 ({type(exc).__name__})"
     except _StoreHit:
         pass
     except Exception as e:  # noqa: BLE001
@@ -264,6 +269,9 @@ def build_inputs(
         "index": index,
         "macro": macro,
         "macro_news": macro_news,
+        "news_evidence": ingest.news_evidence(
+            (sources_cfg or ingest.SourcesConfig()).news, market=market, asof=asof, gaps=gaps,
+        ),
         "market_notes": notes,
         "hedge": {
             "state": regime.get("state"),

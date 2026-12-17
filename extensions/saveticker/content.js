@@ -342,6 +342,8 @@
                             const detailHtml = clean(panel);
                             if (byteLength(detailHtml) <= 256 * 1024)
                                 details.push({ title, html: detailHtml });
+                            else
+                                details.push({ title, error: 'api_response_too_large' });
                         }
                     }
                     const close = find('닫기') || find('Close');

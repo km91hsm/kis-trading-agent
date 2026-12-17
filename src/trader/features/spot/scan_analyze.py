@@ -15,6 +15,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from trader.features.spot import locks, tools
+from trader.features.spot.research import RESEARCH
 from trader.features.spot.schemas import CHECKPOINT_NAMES
 from trader.features.spot.session_kinds import AGENTS, ANALYZE
 from trader.kernel.execution import core, horizon
@@ -28,8 +29,14 @@ from trader.kernel.registry import hooks
 from trader.kernel.registry.types import JobSpec, QueueKind
 from trader.kernel.session import calls, usage
 from trader.kernel.session.agents import by_name
-from trader.kernel.session.run_store import market_dir, read_checkpoint, run_date_for
-from trader.kernel.session.runner import SessionSpec, ThrottleBlocked, is_fake, run_session
+from trader.kernel.session.run_store import market_dir, read_checkpoint, run_date_for, run_dir
+from trader.kernel.session.runner import (
+    SessionSpec,
+    ThrottleBlocked,
+    is_fake,
+    output_error,
+    run_session,
+)
 
 logger = logging.getLogger("trader.spot")
 
@@ -159,6 +166,20 @@ def _ensure_quant(deps, ticker: str, market: str, today: date) -> None:
         conn.close()
 
 
+def _automatic_attempts_left(deps, conn, today: date, market: str, ticker: str) -> int:
+    """자동 최초 분석과 보완을 합쳐 운영일 두 번. 직접 요청·기존 결정의 미실행 계좌 재개는 유지."""
+    if is_fake() or not deps.automatic:
+        return 2
+    failed, _ = calls.ticker_failures(
+        conn, day=today, market=market, ticker=ticker, kind=ANALYZE.runs_kind
+    )
+    if failed:
+        d = run_dir(today, market, ticker, deps.state)
+        if output_error(ANALYZE, [(d, RESEARCH.completed_stage)]):
+            return max(0, 2 - failed)
+    return 2
+
+
 def analyze_targets(
     deps, market: str, targets: list[dict], *, today: date, dry_run: bool | None = None
 ) -> dict:
@@ -181,16 +202,18 @@ def analyze_targets(
     snapshot_listed(deps, market, [t for t in targets if t.get("discovery") == "listed"])
     # 종목당 세션 1회(--max-budget-usd 는 세션 단위). 실패한 종목은 기록하고 다음 종목으로.
     ok, failed, sessions = 0, [], []
+    retry_limited = []
+    skipped = None
     stopped = False
     for t in targets:
         if deps.stop_event.is_set():
             # SIGTERM 뒤 shutdown(wait=True) 가 이 잡을 기다린다. 남은 종목 세션을 계속 띄우면
             # launchd ExitTimeOut(세션 1회 기준) 안에 못 끝나 SIGKILL 된다
-            left = len(targets) - ok - len(failed)
+            left = len(targets) - ok - len(failed) - len(retry_limited)
             logger.warning("종료 중: 남은 analyze 세션 %d건 생략 %s", left, market)
             stopped = True
+            skipped = "종료 중"
             break
-        _collect(deps, market, t, today)
         conn = deps.conn_factory()
         try:
             shown = names.display(conn, _cache_dir(deps), market, t["ticker"])
@@ -206,6 +229,12 @@ def analyze_targets(
             )
             try:
                 with locks.lock_for(market, t["ticker"]):
+                    left = _automatic_attempts_left(deps, conn, today, market, t["ticker"])
+                    if not left:
+                        retry_limited.append(t["ticker"])
+                        logger.info("자동 분석 재시도 한도 도달 %s %s", market, t["ticker"])
+                        continue
+                    _collect(deps, market, t, today)
                     res = run_session(
                         SessionSpec(
                             market=market, date=today, tickers=[t], dry_run=dry, asof=deps.now()
@@ -215,13 +244,14 @@ def analyze_targets(
                         agents=by_name(AGENTS),
                         cancel=deps.stop_event,
                         checkpoint_names=CHECKPOINT_NAMES,
+                        allow_retry=left > 1,
                     )
             except ThrottleBlocked as e:
                 # 도중에 감속 기준을 넘었다 — 남은 종목도 같은 이유로 막히니 멈춘다(실패 아님)
                 logger.info("analyze 생략(사용량 감속) %s: %s", market, e)
                 throttle_notice(deps, market, str(e))
-                return {"targets": len(targets), "ok": ok, "failed": failed, "sessions": sessions,
-                        "skipped": f"사용량 감속 — {e}"}  # fmt: skip
+                skipped = f"사용량 감속 — {e}"
+                break
             except Exception as e:  # noqa: BLE001 - 한 종목 세션 실패가 나머지를 막지 않는다
                 logger.exception("analyze 세션 기동 실패 %s %s", market, t["ticker"])
                 failed.append(t["ticker"])
@@ -237,13 +267,24 @@ def analyze_targets(
         else:
             failed.append(t["ticker"])
             _send(deps, messages.event("분석 실패", f"{market} {shown}: {res.error}"))
-    return {
+    out = {
         "targets": len(targets),
         "ok": ok,
         "failed": failed,
         "sessions": sessions,
         "stopped": stopped,
     }
+    if retry_limited:
+        out["retry_limited"] = retry_limited
+        if not ok and not failed:
+            skipped = skipped or "오늘 자동 분석 재시도 한도 도달"
+    if skipped:
+        out["skipped"] = skipped
+    if failed and not ok:
+        out["error"] = f"{market} 분석 성공 0건, 실패 {len(failed)}건"
+    elif ok and ok < len(targets):
+        out["partial"] = True
+    return out
 
 
 def analyze_body(deps, market: str, *, scan_error: str | None = None) -> dict:

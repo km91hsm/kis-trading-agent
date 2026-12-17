@@ -36,4 +36,17 @@ MIGRATIONS = (
               UNIQUE(decision_id, account_id))""",
         ),
     ),
+    Migration(
+        24, "policy_trials", owner="evaluation",
+        statements=(
+            """CREATE TABLE policy_days (
+              market TEXT NOT NULL, version TEXT NOT NULL, day TEXT NOT NULL,
+              created_at TEXT NOT NULL, updated_at TEXT NOT NULL, status TEXT NOT NULL,
+              frame TEXT NOT NULL, inputs TEXT NOT NULL, stages TEXT NOT NULL,
+              PRIMARY KEY(market,version,day))""",
+            """CREATE TABLE policy_reports (
+              market TEXT NOT NULL, version TEXT NOT NULL, updated_at TEXT NOT NULL,
+              summary TEXT NOT NULL, PRIMARY KEY(market,version))""",
+        ),
+    ),
 )

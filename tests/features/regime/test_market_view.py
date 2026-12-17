@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from tests.features.accounts.conftest import make_account
-from trader.features.regime import market_view
+from trader.features.regime import inputs, market_view
 from trader.features.regime import regime as regime_mod
 from trader.features.regime.session_kinds import MARKET, MARKET_AGENTS, agents_for_runner
 from trader.features.regime.settings import HedgeCfg
@@ -64,6 +64,32 @@ class _Market:
         ]
 
 
+@pytest.mark.parametrize(
+    ("asof", "expected"),
+    [
+        ("2026-10-09T21:25:00+09:00", "2026-10-08"),  # 뉴욕 장전
+        ("2026-10-10T00:35:00+09:00", "2026-10-08"),  # KST 자정 뒤에도 뉴욕 장중
+        ("2026-10-10T05:05:00+09:00", "2026-10-09"),  # 마감 뒤
+    ],
+)
+def test_us_market_inputs_and_quant_use_completed_local_candles(lctx, asof, expected):
+    class Market(_Market):
+        def get_daily_us(self, ticker, exchange, days):
+            rows = self.get_daily_kr(ticker, days)
+            rows[-1] = rows[-1].model_copy(update={"high": 777, "low": 1})
+            return [*rows, rows[-1].model_copy(update={"date": D + timedelta(days=1)})]
+
+    now = datetime.fromisoformat(asof)
+    client = Market()
+    quant = inputs.proxy_candles(client, "US", lctx.settings.hedge, now=now)
+    result = market_view.build_inputs(lctx, market="US", today=D, asof=now, market_client=client)
+    index = result["index"]
+    assert index["closes"][-1]["date"] == quant[-1].date.isoformat() == expected
+    assert (index["high_60"], index["low_60"]) == (
+        ("777", "1") if expected == "2026-10-09" else ("101", "99")
+    )
+
+
 def test_build_inputs_prefers_news_store_over_google(lctx, conn, respx_mock):
     """저장소에 최근 뉴스가 있으면 구글 질의를 부르지 않고 태그 종목까지 싣는다 (Phase 19)."""
     import httpx
@@ -106,7 +132,7 @@ def test_build_inputs_collects_regime_index_and_notes(lctx, conn, accounts):
         lctx, market="KR", today=D, asof=T0, market_client=_Market(), accounts=accounts
     )
     assert inp["regime"]["state"] == "bear" and inp["regime"]["values"]["close"] == 95.0
-    assert inp["index"]["symbol"] == "069500" and len(inp["index"]["closes"]) == 6
+    assert inp["index"]["symbol"] == "069500" and len(inp["index"]["closes"]) == 5
     assert inp["proxy"] == "KOSPI200" and inp["hedge"]["max_weight_pct"] == 0.2
     assert inp["market_notes"] == [] and isinstance(inp["errors"], dict)
     p = market_view.save_inputs(inp, market="KR", today=D, state=None)
@@ -149,6 +175,7 @@ def test_market_session_uses_market_agents(lctx, conn, monkeypatch):
     def runner(cmd, **kw):
         seen["agents"] = json.loads((Path(kw["cwd"]) / "agents.json").read_text(encoding="utf-8"))
         seen["stdin"] = json.loads(kw["input"])
+        MARKET.fake(lctx, SessionSpec(market="KR", date=D, tickers=[], kind="market"))
         from subprocess import CompletedProcess
 
         return CompletedProcess(

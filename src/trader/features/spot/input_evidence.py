@@ -210,6 +210,7 @@ def _source_coverage(data: dict) -> list[dict]:
 def _group_refs(group: str, data: dict) -> list[str]:
     aliases = {
         "news": ["news_macro.news"],
+        "news_evidence": ["news_macro.news_evidence", "news_evidence"],
         "macro": ["news_macro.macro"],
         "events": ["news_macro.events"],
         "community": ["sentiment.community"],

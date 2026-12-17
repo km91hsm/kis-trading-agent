@@ -44,7 +44,7 @@ test("Codex participation can be enabled and disabled, persists server result, a
   expect(toggle().getAttribute("aria-checked")).toBe("true");
   expect(container.textContent).toContain("1판은 Claude 강세 · Codex 약세, 2판은 Codex 강세 · Claude 약세");
   expect(container.textContent).toContain("사용률 미제공");
-  expect(container.textContent).toContain("도중에 Codex 가 실패하면 그 분석은 실패로 끝나고, 같은 분석을 다시 할 때 Claude 2인 토론으로 진행합니다");
+  expect(container.textContent).toContain("Codex 토론 호출이 실패하면 Claude가 양쪽 역할을 맡아 같은 분석을 한 번 자동 재시도합니다");
   expect(container.textContent).not.toContain("새 결정을 보류");
   await act(async () => toggle().click());
   await flush();
@@ -60,7 +60,7 @@ test("shows both lanes when cross debate is on", async () => {
   await flush();
   expect(container.textContent).toContain("1판 Claude 강세 · Codex 약세");
   expect(container.textContent).toContain("2판 Codex 강세 · Claude 약세");
-  expect(container.textContent).toContain("도중에 Codex 가 실패하면 그 분석은 실패로 끝나고, 같은 분석을 다시 할 때 Claude 2인 토론으로 진행합니다");
+  expect(container.textContent).toContain("Codex 토론 호출이 실패하면 Claude가 양쪽 역할을 맡아 같은 분석을 한 번 자동 재시도합니다");
   expect(container.textContent).not.toContain("새 결정을 보류");
 });
 
@@ -77,4 +77,44 @@ test("Codex failed save preserves disabled state and displays error without clai
   await flush();
   expect(toggle.getAttribute("aria-checked")).toBe("false");
   expect(container.querySelector('[role="alert"]')?.textContent).toContain("설정을 저장하지 못했습니다");
+});
+
+test.each([["ok", "성공"], ["error", "실패"]])("shows latest completed Codex call %s separately from error history", async (status, label) => {
+  ff = installFakeFetch({
+    "GET /api/settings/codex-debate": {
+      ...settings(true), last_error: "Codex 비정상 종료(exit=1)",
+      last_call: { status, finished_at: "2026-11-07T01:05:01.000Z" },
+    },
+  });
+  const { container } = render(<CodexDebate />);
+  await flush();
+  expect(container.textContent).toContain(`최근 완료된 Codex 토론 호출 ${label}`);
+  expect(container.textContent).toContain("10:05");
+  expect(container.textContent).toContain("최근 Codex 토론 오류");
+  expect(container.textContent).toContain("Codex 비정상 종료(exit=1)");
+});
+
+test("토론 이력이 없어도 정책과 문서의 공용 사용량을 용도별로 표시한다", async () => {
+  ff = installFakeFetch({
+    "GET /api/settings/codex-debate": {
+      ...settings(true), last_call: null,
+      usage: { ...settings().usage, calls: 3, errors: 2, daily_call_cap: 8, by_purpose: {
+        debate: { calls: 0, errors: 0, blocked: 0 },
+        document: { calls: 1, errors: 0, blocked: 1 },
+        policy: { calls: 2, errors: 1, blocked: 0 },
+        unknown: { calls: 0, errors: 0, blocked: 0 },
+      } },
+    },
+  });
+  const { container } = render(<CodexDebate />);
+  await flush();
+  expect(container.textContent).toContain("완료된 Codex 토론 호출이 없습니다");
+  expect(container.textContent).toContain("3 / 8회");
+  const rows = Array.from(container.querySelectorAll("tbody tr"), r => Array.from(r.querySelectorAll("td"), c => c.textContent));
+  expect(rows).toEqual([
+    ["분석 토론", "0", "0", "0"],
+    ["문서 분석", "1", "0", "1"],
+    ["가상 정책 평가", "2", "1", "0"],
+  ]);
+  expect(container.textContent).toContain("호출 전 차단");
 });

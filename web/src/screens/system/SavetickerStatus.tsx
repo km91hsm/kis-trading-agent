@@ -5,6 +5,7 @@ import { Stats } from "../../components/Stats";
 import { Table, type Column } from "../../components/Table";
 import { errorText, postJson } from "../../lib/api";
 import { fmtInt, fmtWhen } from "../../lib/format";
+import { ReportLibrary } from "./ReportLibrary";
 import { SavetickerInstallCard } from "./SavetickerInstall";
 import type { CollectionState, SavetickerResp, SavetickerStream } from "./system";
 import "./SavetickerStatus.css";
@@ -105,6 +106,7 @@ export function SavetickerStatus({ s }: { s: SavetickerResp }) {
       <span className="data-muted">항목 ID: {r.id}</span>
     </div>} />
     </details>
+    <ReportLibrary />
     <details className="collection-guide">
       <summary>시각과 상태 읽는 법</summary>
       <p>응답 성공과 값 변화는 다릅니다. 최근 응답은 부분·0건 응답을 포함하고, 유효 자료는 1건 이상 저장된 마지막 수집입니다.</p>

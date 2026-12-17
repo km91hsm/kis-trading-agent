@@ -46,7 +46,7 @@ def _deps(project, *, stop=None):
         c.close()
     return DaemonDeps(
         settings=SimpleNamespace(),
-        schedule=SimpleNamespace(),
+        schedule=SimpleNamespace(saveticker_reports=SimpleNamespace(interval_s=300)),
         conn_factory=lambda: db.connect(ledger),
         state=project / "state",
         now=lambda: NOW,
@@ -82,7 +82,9 @@ def test_job_registered(project):
     jobs = build(
         [FEATURE], schedule=deps.schedule, settings=deps.settings, markets=["KR"], ctx=deps
     )
-    (sj,) = jobs
+    sj, report_job = jobs
+    assert report_job.id == "saveticker_report_analysis"
+    assert report_job.interval_s == 300
     assert sj.id == "saveticker" and sj.spec.kind == "saveticker"
     assert sj.trigger_kwargs == {"seconds": 60}
     assert sj.spec.teardown is None  # 띄운 프로세스가 없으니 정리할 것도 없다
@@ -219,3 +221,20 @@ def test_sync_without_update_is_silent_and_failure_is_isolated(project, monkeypa
     monkeypatch.setattr(bridge_install, "sync", boom)
     out = job.watch(deps, None)
     assert out["extension_sync"].startswith("실패") and out["service"] == "확장 미등록"
+
+
+def test_report_analysis_is_opt_in_and_shutdown_skips_model(project, monkeypatch):
+    deps = _deps(project)
+    assert job.analyze_report(deps, None)["skipped"]
+    (project / "config" / "sources.yaml").write_text(
+        "saveticker: {analyze_reports: true}\n", encoding="utf-8",
+    )
+    deps.stop_event.set()
+    assert job.analyze_report(deps, None)["skipped"] == "종료 중"
+    deps.stop_event.clear()
+    calls = []
+    monkeypatch.setattr(job, "process_next_report", lambda root, **kwargs: calls.append(root) or {
+        "status": "done",
+    })
+    assert job.analyze_report(deps, None)["status"] == "done"
+    assert calls == [project / "state" / "external" / "saveticker"]

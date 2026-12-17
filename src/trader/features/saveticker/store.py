@@ -37,11 +37,13 @@ _LAST_GOOD_SQL = (
 )
 
 _CACHED_NEWS_DETAIL_SQL = (
-    "SELECT payload FROM revisions WHERE stream='news_all' AND item_id=? AND received_at<=? "
+    "SELECT seq,payload FROM revisions WHERE stream='news_all' AND item_id=? AND received_at<=? "
     "AND json_extract(payload,'$.kind')='news' "
     "AND COALESCE(json_extract(payload,'$.published_at'), received_at)<=? "
     "AND (? IS NULL OR json_extract(payload,'$.published_at')=?) "
-    "AND json_extract(payload,'$.detail_status')='ok' AND TRIM(json_extract(payload,'$.body'))<>'' "
+    "AND ((json_extract(payload,'$.detail_status')='ok' "
+    "AND TRIM(json_extract(payload,'$.body'))<>'') "
+    "OR json_extract(payload,'$.detail_status')='body_too_large') "
     "ORDER BY seq DESC LIMIT 1"
 )
 
@@ -83,6 +85,9 @@ class Store:
                     seq INTEGER PRIMARY KEY, stream TEXT NOT NULL, item_id TEXT NOT NULL,
                     received_at TEXT NOT NULL, digest TEXT NOT NULL, payload TEXT NOT NULL,
                     view TEXT NOT NULL DEFAULT '{}'
+                );
+                CREATE TABLE IF NOT EXISTS revision_floor (
+                    singleton INTEGER PRIMARY KEY CHECK(singleton=1), seq INTEGER NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS revisions_lookup
                     ON revisions(stream, item_id, seq);
@@ -143,6 +148,11 @@ class Store:
 
     @staticmethod
     def _write_revisions(db, data, *, only_new=False):
+        # BEGIN IMMEDIATE 안에서 개정 번호를 배정한다. 기존 대용량 테이블도 재작성하지 않는다.
+        seq = db.execute(
+            "SELECT max(coalesce((SELECT max(seq) FROM revisions),0),"
+            "coalesce((SELECT seq FROM revision_floor),0))"
+        ).fetchone()[0]
         changed = 0
         for item in data["items"]:
             prior = db.execute(
@@ -170,9 +180,10 @@ class Store:
                     item["group_headline"] = headline
                 digest = _item_digest(data["stream"], item)
             db.execute(
-                "INSERT INTO revisions(stream,item_id,received_at,digest,payload,view) "
-                "VALUES (?,?,?,?,?,?)",
+                "INSERT INTO revisions(seq,stream,item_id,received_at,digest,payload,view) "
+                "VALUES (?,?,?,?,?,?,?)",
                 (
+                    seq + changed + 1,
                     data["stream"],
                     item["id"],
                     data["observed_at"],
@@ -433,7 +444,8 @@ class Store:
         except Exception:  # noqa: BLE001 — 상태 기록 실패가 거절 응답을 바꾸지 않는다
             return
 
-    def prune(self, *, today: date, keep_days: int) -> dict[str, int]:
+    def prune(self, *, today: date, keep_days: int,
+              analyzed_pdfs: set[str] | None = None) -> dict[str, int]:
         """보관 기간(`keep_days`)보다 오래된 이력을 지운다(멱등): 변경 버전·화면 캡처(스트림별
         마지막 것은 남김 — latest·status 의 원본), 날짜 폴더 JSONL, PDF 원본(추출 텍스트·manifest 는
         작아서 남김). 지운 SQLite 공간은 파일을 줄이지 않고 다음 쓰기가 재사용한다."""
@@ -442,9 +454,20 @@ class Store:
         out = {"revisions": 0, "captures": 0, "day_dirs": 0, "pdfs": 0}
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            out["revisions"] = db.execute(
-                "DELETE FROM revisions WHERE received_at < ?", (stamp,)
-            ).rowcount
+            # INTEGER PRIMARY KEY는 마지막 행을 지우면 번호를 재사용한다. 외부 커서를 보존한다.
+            db.execute(
+                "INSERT INTO revision_floor VALUES(1,coalesce((SELECT max(seq) FROM revisions),0)) "
+                "ON CONFLICT(singleton) DO UPDATE SET seq=max(seq,excluded.seq)"
+            )
+            sql = "DELETE FROM revisions WHERE received_at < ?"
+            params = [stamp]
+            if analyzed_pdfs is not None:
+                sql += """ AND (stream!='news_reports'
+                    OR json_extract(payload,'$.attachment.sha256') IS NULL
+                    OR json_extract(payload,'$.attachment.sha256') IN
+                    (SELECT value FROM json_each(?)))"""
+                params.append(json.dumps(sorted(analyzed_pdfs)))
+            out["revisions"] = db.execute(sql, params).rowcount
             db.execute(
                 "DELETE FROM legacy_news_ids WHERE NOT EXISTS "
                 "(SELECT 1 FROM revisions WHERE stream='news_all' "
@@ -480,6 +503,8 @@ class Store:
         if attachments.is_dir():
             limit = datetime.combine(cutoff, time.min, UTC).timestamp()
             for pdf in attachments.glob("*.pdf"):
+                if analyzed_pdfs is not None and pdf.stem not in analyzed_pdfs:
+                    continue
                 try:
                     if pdf.stat().st_mtime < limit:
                         pdf.unlink()
@@ -525,11 +550,15 @@ class Store:
                 resolved.append(item.model_copy(update={"id": canonical}))
         return resolved
 
-    def cached_news_details(self, items: list[Item], *, asof: datetime) -> dict[str, Item]:
-        """수신한 기사 ID별로 그 시점까지 저장된 가장 최근 본문을 찾는다."""
+    def news_detail_history(
+        self, items: list[Item], *, asof: datetime
+    ) -> dict[str, tuple[int, Item]]:
+        """기사마다 마지막으로 확인한 상세의 순번과 완전 수신·크기 제한 결과를 찾는다."""
         if asof.tzinfo is None:
             raise ValueError("asof에 시간대가 필요합니다")
-        pending = [item for item in items if not item.body]
+        pending = [
+            item for item in items if not item.body and item.detail_status != "body_too_large"
+        ]
         if not pending:
             return {}
         stamp = asof.astimezone(UTC).isoformat()
@@ -541,12 +570,17 @@ class Store:
                     _CACHED_NEWS_DETAIL_SQL, (item.id, stamp, stamp, published, published)
                 ).fetchone()
                 if row:
-                    cached[item.id] = Item.model_validate_json(row["payload"])
+                    known = Item.model_validate_json(row["payload"])
+                    cached[item.id] = (row["seq"], known)
         return cached
 
     def reuse_news_details(self, items: list[Item], *, asof: datetime) -> list[Item]:
         """새 목록의 기사에 기존 본문을 채워 상세 조회 실패 시에도 보존한다."""
-        cached = self.cached_news_details(items, asof=asof)
+        cached = {
+            key: item
+            for key, (_, item) in self.news_detail_history(items, asof=asof).items()
+            if item.detail_status == "ok"
+        }
         return [
             item.model_copy(
                 update={

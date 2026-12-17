@@ -7,7 +7,7 @@ from decimal import Decimal
 
 import pytest
 
-from tests.features.spot.conftest import PRICE, D, ectx, make_account
+from tests.features.spot.conftest import PRICE, D, ectx, make_account, seed_regime
 from tests.features.spot.helpers import ok_decision
 from trader.features.accounts import modes
 from trader.features.accounts.settings import to_broker_account
@@ -39,6 +39,7 @@ def rl(project, conn, settings, ports, monkeypatch):
         make_account("paper-main", "paper", "auto", markets=["KR", "US"]),
         make_account("real-main", "real", "off", markets=["KR"]),
     ]
+    seed_regime(conn, settings)
     ctx = ectx(ports, settings, conn, accounts, {a.id: _broker(a) for a in accounts})
 
     def set_sizer(sizer):

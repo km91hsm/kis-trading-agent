@@ -23,7 +23,7 @@ CLI(`uv run trader spot --help` 로 확인):
 
 - `trader spot analyze --ticker … [--market KR|US --exchange NAS|NYS|AMS --asof … --dry-run --skip-collect]` — 종목 하나. `--dry-run` 은 판정·기록까지만이고 주문·승인 요청이 없다. 이미 있는 단계는 건너뛰므로 재실행하면 빠진 단계부터 이어간다.
 - `trader spot monitor --market KR|US [--once --interval 60 --dry-run]` — 보유종목 장중 점검(손절 즉시 매도, 트리거 → 인라인 재평가 세션). 틱마다 JSON 한 줄. 자동 주문이 나가므로 사용자 전용. 데몬은 `{market}_monitor` 잡(게이트 `monitor`, 주기 `schedule.yaml <시장>.monitor.interval_s`)이 같은 `monitor.monitor_once` 를 부르고 재평가는 큐 kind `reevaluate` 로 넘긴다.
-- `trader spot fills sync [--account <id> --date YYYY-MM-DD]` — 계좌별 체결을 원장에 적재(멱등). 계좌마다 JSON 한 줄, 조회 실패 시 exit 1.
+- `trader spot fills sync [--account <id> --date YYYY-MM-DD]` — 계좌별 체결을 원장에 적재(멱등). 계좌마다 JSON 한 줄, 조회 실패 시 exit 1. 모의 미국 주문·체결의 `sll_buy_dvsn_cd`는 `01`(매도), `02`(매수)만 허용한다. 값이 빠졌거나 다른 값이면 조회 전체가 `INCOMPLETE`로 실패해 미확정 주문을 임의로 확정하지 않는다.
 - `trader spot balance refresh [--market KR|US --force]` — 브로커 잔고를 읽어 `positions_snapshot` 갱신(조회만). 시장별 JSON 한 줄.
 - `trader spot reconcile --market KR|US` — 브로커 보유 vs 스냅샷 대사(불일치는 스냅샷만 보정, 주문 유지). 계좌·시장마다 JSON.
 - `trader spot approvals list|approve <id>|reject <id>` — `list` 는 만료분을 정리한 뒤 대기 요청을 보여 준다.
@@ -59,7 +59,7 @@ CLI(`uv run trader spot --help` 로 확인):
 
 ## 규약
 
-- 레인은 `trader.kernel.*` 만 import 한다. 계좌·수집·국면 같은 서비스 기능은 `Boot.ports`(`accounts`·`inputs`·`regime`·`scan`·`scalp`)로 주입받는다. `ExecContext.ports`·`ToolContext.ports` 에 `regime` 이 없으면 국면 bull·기울기 0·킬스위치/블랙아웃 없음, `scan` 이 없으면 테마 규칙 생략으로 본다(`registry.import_violations`). 지연 import 로 다른 기능에 닿지 않고 전부 포트·커널을 경유한다.
+- 레인은 `trader.kernel.*` 만 import 한다. 계좌·수집·국면 같은 서비스 기능은 `Boot.ports`(`accounts`·`inputs`·`regime`·`scan`·`scalp`)로 주입받는다. `hedge.enabled`이면 당일 국면을 확인할 수 없는 일반 현물 BUY/ADD는 보류한다. `regime` 포트 누락, 시장 운영일 불일치, 필수 지표 부족, 갱신 실패를 포함하며 수동 RISK_ON도 동일하다. 매도·위험 청산·헤지·현금 운용·단타는 해당 보류 대상에서 제외한다. `scan`이 없으면 테마 규칙을 생략한다(`registry.import_violations`). 지연 import 로 다른 기능에 닿지 않고 전부 포트·커널을 경유한다.
 - 모든 주문·승인은 `kernel/execution` 코어를 지난다. 계좌 모드·일시정지는 `ExecContext.policy`·`paused` 콜백(accounts 포트)으로 받는다(일시정지는 새 매수·판단 매도·승인 실행만 막고 위험 청산 `risk_exit` 은 전송). 알림·로그에는 계좌 id 만 쓴다. `dry_run` 은 인자가 아니라 env `TRADER_DRY_RUN` 하나로 하위 프로세스(LLM 세션)까지 전달한다.
 - 스키마 모델은 `extra="forbid"`. 가격은 양수만, `target_weight` 는 0~0.25. 쓰기 허용·전제조건은 `WRITE_RULES`(glob) + 스키마·파일명↔페이로드 일치·`debate_rounds` 상한이 강제한다.
 - 원장 쓰기는 호출마다 commit 하고 행 단위로 멱등이다(같은 단계 재적재 = 덮어쓰기, 행 id 유지). 로거는 `trader.spot`.
@@ -71,7 +71,7 @@ CLI(`uv run trader spot --help` 로 확인):
 - 응답 없는 주문(`unknown`, 주문번호 없음)은 체결 동기화 앞의 `fills.resolve_unknown` 이 KIS 당일 주문 목록(`broker.get_orders`, 미체결 포함)으로 확정한다. 낯선 주문 1건과 수량이 맞으면 주문번호를 붙여 `accepted`. 목록에 없을 때 `failed`(미접수 확정 알림)로 닫는 것은 **손절 매도(`origin=stop`)뿐**이고, `UNKNOWN_GRACE`(2분) 뒤 두 번 연속 없어야 한다(첫 부재는 `message` 에 "미접수 의심" 만) — unknown 손절이 마감까지 다음 손절을 막지 않게 하되, 매수·판단 매도는 중복 주문을 KIS 가 막아 주지 않으므로 마감 만료까지 그대로 둔다. 후보가 여럿이거나 조회가 실패·잘리면 그대로 둔다.
 - 손절 주문이 연속 `SL_REJECT_LIMIT`(3)번 거부되면 `SL_REJECT_COOLDOWN_MIN`(10분) 쉬고 그때 한 번만 알린다(control `sl_rejects:<계좌>:<시장>:<종목>:<현지 날짜>`). 통신·게이트웨이 실패(`NETWORK`·`HTTP*`·`EGW*`)는 세지 않는다.
 - 최신 결정이 보유 시작일 이전 날짜면 그 손절가는 쓰지 않는다(기본 `stop_loss_pct` 만). 새 매수 체결이 아직 원장에 없어 보유 시작일을 모르면 지난 보유분이 닫힌 날(`last_flat_day`)과 비교한다. 단타가 든 수량(`ports["scalp"].open_legs`, 계좌·종목별)은 그 계좌 보유가 단타 수량 이하일 때만 점검에서 뺀다.
-- 시세·보유 조회 실패로 점검하지 못한 종목은 결과 `unchecked` 에 싣고, 연속 `BLIND_TICKS`(5)틱이면 알림 1회 + 운영 점검 `spot.monitor_blind.<시장>`(control `monitor_blind:<시장>`).
+- 시세·보유 조회 실패로 점검하지 못한 종목은 결과 `unchecked` 에 싣고, 연속 `BLIND_TICKS`(5)틱이면 알림 1회 + 운영 점검 `spot.monitor_blind.<시장>`(control `monitor_blind:<시장>`). 경고에 마지막 점검 시각(KST)과 KIS 오류 코드를 표시하며, 다음 장중 점검이 성공하면 해제한다.
 - 승인 집행은 데몬의 dry-run 을 따른다(`ExecContext.dry_run` — 요청은 pending 유지).
 
 ## 테스트
@@ -108,6 +108,7 @@ CLI·명령
 - 텔레그램 핸들러는 `CommandContext.ports["accounts"]` 로 계좌·브로커·정책을 받는다(포트가 없으면 안내만, 주문 없음).
 - `approvals_expire` 잡은 `boot` 를 부르지 않고 `ctx.conn_factory()`·`ctx.now`·`ctx.notifier` 로 계좌·브로커 없는 최소 `ExecContext` 를 만든다(만료는 conn+now 만 쓴다).
 - `approval_line` 은 spot `messages.py` 가 소유한다(커널 `notify.messages` 의 ENV·SIDE·`money`·`kst_hhmm` 재사용).
+- 모의 미국 잔고는 NASD·NYSE·AMEX를 각각 조회하고, 모의 해외 체결은 거래소를 비워 전체 조회한 뒤 미국 주식만 반영한다. 두 조회가 모의 서비스 지연 코드 `90020000`을 받으면 0.5초 뒤 한 번 더 읽는다. 모의 미국 체결 조회가 실패하면 현지 날짜를 `spot_fill_retries`에 보관한다. 다음 동기화는 오늘 체결을 먼저 확인하고, 지난 실패일과 미정리 주문일을 최대 10일 다시 읽는다. 지난 날짜의 재시도 간격은 15분이며, 결과 반영 뒤 해당 날짜를 지운다. [KIS 잔고 조회 명세](https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/overseas_stock/inquire_balance/inquire_balance.py) · [KIS 주문체결 조회 명세](https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/overseas_stock/inquire_ccnl/inquire_ccnl.py)
 - 체결 동기화(`fills.py`, `trader spot fills sync`, `fills_sync` 잡·큐 kind): 파생(`fo`) 계좌 분기는 M10 까지 없다(현물 계좌만). 큐 `fills_sync` 본문 `fills_then_balance` 는 체결 동기화 뒤 장 밖이어도 잔고를 바로 다시 읽는다(잔고 실패는 체결 결과를 가리지 않음).
 - balance(`balance.py`, `balance_refresh` 잡, `trader spot balance refresh`)·reconcile(`reconcile.py`, `{market}_reconcile` 잡·큐 kind `reconcile`, `trader spot reconcile`): 옛 동작에서 섹터 자동분류(`_classify`)·메모리 브레이커 인자·fo 분기를 뺐다. 킬스위치 관측·미체결 BUY 회수(`cancel_buys`, 데몬만·dry-run 아님·장중)·헤지/cash_park 제외(`excluded_tickers`)는 M6 에서 `ports["regime"]` 로 다시 연결했다(CLI `balance refresh` 는 관측만). 관측이 킬스위치를 새로 켜면 `notifier` 로 포트의 `killswitch_message` 를 1회 알린다(Ruling P11, 데몬·CLI·실행 경로 공통). `snapshot_age` 는 보유 0건 계좌도 신선도가 보이도록 `account_nav` 를 본다. 대사 알림은 (계좌·시장·날짜) 플래그가 이미 있으면 다시 보내지 않는다(하루 1회). 대사 불일치 알림은 종목 표시명이 아니라 티커를 보여준다(옛 `names.display` — 종목명 해석은 M7 `ticker_names` 캐시 이식 때 복원). `reconcile.us` 는 뉴욕 시각(`tz: America/New_York`).
 
@@ -134,7 +135,7 @@ CLI·명령
 실행·승인
 - 승인 실행의 `pending → approved` 조건부 UPDATE 는 `expires_at > now` 도 요구한다 — 재판정(`recheck`) 도중 만료되면 주문 없이 `expired`(옛 저장소는 실행 시작 때만 만료를 봤다).
 - 계좌 포트는 현물 계좌만 내놓고 정책은 `account_mode`(실전 파생 항상 off)다.
-- 승인 재판정의 킬스위치·bear 거부 문구는 게이트와 같은 꼴(`킬스위치(신규 매수 중단): …`·`국면 bear: 신규 매수 중단`)이다(옛 `킬스위치 켜짐(…) — 신규 매수 중단`·`하락 국면(bear) 전환 — 신규 매수 금지`). `ports["regime"]` 가 없으면 이 둘은 보지 않는다. 승인 계좌가 설정에 없으면 `expired` 로 처리한다. (트리거 가격 재검사는 M5 에서 `resume` 이 맡는다).
+- 승인 재판정의 킬스위치·bear 거부 문구는 게이트와 같은 꼴(`킬스위치(신규 매수 중단): …`·`국면 bear: 신규 매수 중단`)이다(옛 `킬스위치 켜짐(…) — 신규 매수 중단`·`하락 국면(bear) 전환 — 신규 매수 금지`). 일반 매수는 예약 직전에도 국면을 다시 확인한다. 승인할 때에는 지문에 기록된 주문 유형을 우선하고 잔고 조회 뒤 정책을 다시 확인한다. 당일 국면을 확인할 수 없으면 주문을 보내지 않고 `pending`을 유지한다. 승인 선점은 풀어 두며 유효 시간 안에 사람이 다시 승인할 때 재검사한다. 승인 계좌가 설정에 없으면 `expired` 로 처리한다. (트리거 가격 재검사는 M5 에서 `resume` 이 맡는다).
 - `submit-decision` 결과(재개 `resumed_execution` 포함)에 `memory_entry_id` 가 있다(M8, `ports["evaluation"].record_decision` — 포트가 없으면 None). 엔트리는 라운드별(아침 0, 재평가 r<n>)이고 `decided_at` 은 실행 직전 시각이다. 재개 경로는 `skipped_debate` 를 넘기지 않는다(옛과 같음).
 - `approvals.fingerprint` 는 NOT NULL 이라 NULL 지문 승인은 만들 수 없다(옛 `test_approve_legacy_null_fingerprint_passes` → `test_approval_without_fingerprint_cannot_be_created`). 옛 pending 승인의 지문 불일치는 옛 데이터를 옮기지 않으므로 해당 없음.
 - 메모리 서킷브레이커·RL 사이저는 M8 부터 `ports["evaluation"]` 으로 받는다: 브레이커는 `build_portfolio` 가 모의 계좌·스냅샷 기록일 때 **그 계좌** 최근 30일 NAV(`nav_history`)로 갱신한다(옛 `_paper_nav_series` 의 모의 계좌 합산·오늘 NAV 덧붙이기는 하지 않는다 — 스냅샷 뒤라 오늘 NAV 는 이미 들어 있다). RL 사이저는 모의 계좌·BUY/ADD·dry-run 아님·origin 이 stop/hedge/park/scalp 아님·결정 행 있음일 때만 제안하고(`apply` 모드면 게이트가 제안 비중으로 판정), `rl_shadow` 기록은 최종 판정 뒤다. 섹터 자동분류(M11)는 아직 없다. 국면·전략가 기울기·킬스위치(관측·당일 미체결 BUY 회수)·권리 일정은 `ports["regime"]`, 테마는 `ports["scan"]`로 받는다. 킬스위치 회수의 US 거래소는 옛 `universe.us` 대신 관측 표(`ledger.exchange_of`)다. stop/origin 5건·트리거 가격·`resume` 재평가는 M5 에서 들어왔다.
@@ -149,6 +150,13 @@ M5 운영 경로 (monitor·resume·fills·balance·reconcile·reprice·notice·�
 - resume: `_ingest_run` 이 sorted 순서로 적재해 `31_decision_r10` 이 `r2` 보다 먼저 온다 → `already` 경로에서 라운드가 10개 이상이면 decisions 행이 최신이 아닐 수 있다(옛 결함 그대로). `handled_marker` 실패는 `"실패: <error> (<session_id>)"` 문자열이다.
 - monitor: 종목별 오류 격리: 시세·보유 조회는 `KisApiError`·`ValueError` 를 경고로, 한 종목 점검의 그 밖 예외는 `logger.exception` + 결과 `errors` 에 적고 다음 종목으로 넘어간다(옛은 틱 전체가 멈췄다 — 의도한 개선). US `Position.exchange` 는 KIS 잔고 응답에 의존한다. 데몬 `{market}_monitor` 주기는 per_market `schedule_key` 의 `{market}` 포맷(Ruling 15, 커널 수정)으로 `kr/us.monitor.interval_s` 가 실제 적용된다.
 - reprice: `run_once` 반환은 `{repriced, skipped}`(Ruling 17). "개장" 기준은 `monitor.start`(옛 동일). US 거래소 코드는 `ledger.ticker_exchanges` 에서 읽는다. 이미 재호가로 다시 낸 주문(origin `reprice`)은 후보가 아니다 — 틱 중간 예외로 완료 플래그가 안 서도 재제출분을 다시 쫓지 않는다.
+
+### 분석 결과와 재시도
+
+- `checkpoint list`가 보고서와 연구 정책을 확인한다. `can_skip_debate=true`일 때만 합의로 토론을 생략한다. 다른 경우에는 저장된 턴을 유지하고 각 판의 누락된 턴을 채운 뒤 `checkpoint summarize`를 호출한다.
+- 아침 분석은 종목이 일치하고 `Decision` 검증을 통과하는 `30_decision`이 필요하다. 기존 결정의 미실행 계좌만 재개할 때도 같은 결정을 유지한다. 장중 `resume`은 시작 시점의 가장 큰 재평가 번호에 1을 더한 `31_decision_r<n>`을 새로 저장해야 한다.
+- 정기 분석과 뉴스 등 자동 요청은 같은 운영일·시장·종목의 실제 `analyze` 실패를 합산한다. 토론 누락 보완이나 Codex 실패 후 Claude로 전환하는 재시도까지 두 번 실패하고 유효한 결정이 없으면, 남은 자동 요청은 수집 전에 건너뛴다. 수동 요청과 기존 결정의 미실행 계좌 재개는 이 제한을 받지 않는다. 구독 한도와 감속 정책은 별도로 적용한다.
+- 실패한 종목이 있고 성공이 0건이면 잡도 `error`로 종료한다. 일부만 완료하면 결과에 `partial=true`와 성공 수(`ok`), 실패 목록(`failed`)을 남긴다. 자동 재시도 한도에 걸린 종목은 `retry_limited`에 따로 기록하며 전부 생략했으면 `skipped`로 표시한다.
 
 M7 scan_analyze (`scan_analyze.py`, `05_quant`)
 - `{market}_scan_analyze` 잡(cron `schedule.yaml scan_analyze.{kr,us}` 기본 07:30 KST / 08:30 뉴욕, 게이트 market)·큐 kind `scan_analyze`·`analyze_ticker`(종목 락 `locks.lock_for` 를 재평가와 공유). 스캔은 `ports["scan"].run_scan`, 분석 세션은 spot 이 돈다. 훅 자리 `scan_analyze.pre`·`scan_analyze.post`(후자는 섀도 기록용으로 비어 있음).

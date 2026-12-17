@@ -18,6 +18,7 @@ import { usePaged } from "../../lib/usePaged";
 import { body, failed } from "../performance/ResourceView";
 import { useMarket, type Market } from "./Data.tsx";
 import { Events } from "./Events";
+import { NewsFulltext } from "./NewsFulltext";
 import { NEWS_SOURCES, newsRows, sourceLabel, USED_CHIP, type Names, type NewsLabels, type NewsRefs, type NewsResp, type NewsRow } from "./data.ts";
 
 type ManualResp = { market: string; items: { received_at: string; title: string; url: string; note: string }[] };
@@ -134,6 +135,7 @@ export function News() {
 
   return (
     <>
+      <NewsFulltext market={market} ticker={filterTicker} />
       <div className="perf-filters">
         <span className="chips" role="group" aria-label="출처" data-news-sources>
           {NEWS_SOURCES.map((x) => (

@@ -1,5 +1,6 @@
 // 섀도 기준선 비교(평균차·95% 구간, min_pairs 메모)·최근 10일 표, RL 모델 요약·섀도 집계·섀도 거래 표(30행 Pager),
 // 실험 표(행을 펼치면 GET /analytics/rl/experiments/{version} — 학습 기간·스텝·시드·폴드 Stats + 정책별 요약 표).
+import { PolicyTrial } from "./PolicyTrial";
 import { Card } from "../../components/Card";
 import { Chip } from "../../components/Chip";
 import { Empty } from "../../components/Empty";
@@ -31,6 +32,7 @@ export function ShadowTables({ data }: { data: Shadow }) {
   const summary = shadowSummary(data);
   return (
     <>
+      {data.trial && <PolicyTrial data={data.trial} />}
       <p className="perf-note">LLM − 기준선 선행 수익률 차 · 최소 쌍 {data.min_pairs}</p>
       {summary ? <Empty title={summary} /> : <Table columns={pairCols} rows={shadowRows(data)} rowKey={(r) => r.key} empty="만기 쌍 없음" />}
       <h3 className="perf-sub">최근 10일</h3>

@@ -11,6 +11,7 @@ from trader.features.accounts import api as accounts_api
 from trader.features.accounts.ports import AccountsPortImpl
 from trader.features.evaluation.ports import EvaluationPortImpl
 from trader.features.regime import ports as regime_ports
+from trader.features.regime import regime
 from trader.features.scan import ports as scan_ports
 from trader.features.spot import executor
 from trader.kernel.cli.boot import build_registry
@@ -19,6 +20,7 @@ from trader.kernel.config.loader import load
 from trader.kernel.ledger import db
 from trader.kernel.registry import discover
 from trader.kernel.registry.contracts import all_migrations
+from trader.kernel.session.run_store import run_date_for
 
 D = date(2026, 10, 9)
 T0 = datetime(2026, 10, 9, 1, 0, tzinfo=UTC)
@@ -94,6 +96,16 @@ class Notes:
     def send(self, text: str, *, escape: bool = True) -> bool:
         self.sent.append(text)
         return True
+
+
+def seed_regime(conn, settings, now=T0, *, market="KR"):
+    """정상 매수 경로를 검증할 때 시장 운영일에 맞춰 합성 완성 종가로 국면을 준비한다."""
+    cfg = settings.hedge
+    regime.update(
+        conn, market, closes=[100] * regime.required_closes(cfg), cfg=cfg,
+        today=run_date_for(market, now), now=now,
+    )
+    return regime_ports.RegimePortImpl(settings)
 
 
 def ectx(ports, settings, conn, accounts, brokers, **kw) -> executor.ExecContext:

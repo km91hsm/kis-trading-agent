@@ -19,6 +19,7 @@ from tests.features.spot.approval_helpers import (
     make_pending,
     make_port,
 )
+from trader.features.regime.ports import RegimePortImpl
 from trader.features.spot.feature import FEATURE
 from trader.kernel.broker.errors import UNKNOWN_RESPONSE_CODE, KisApiError
 from trader.kernel.broker.fake import FakeBroker
@@ -26,7 +27,7 @@ from trader.kernel.daemon import queue as jobq
 from trader.kernel.daemon.queue_jobs import QueueState, queue_tick
 from trader.kernel.daemon.runner import DaemonDeps
 from trader.kernel.execution import ledger as xledger
-from trader.kernel.ledger import db
+from trader.kernel.ledger import control, db
 from trader.kernel.web.routers import jobs as jobs_router
 
 FAST = frozenset({"fast"})
@@ -84,7 +85,7 @@ def daemon_deps(project, settings, accounts, brokers):
         stop_event=threading.Event(),
         dry_run=False,
         notifier=Sent(),
-        ports={"accounts": make_port(accounts, brokers)},
+        ports={"accounts": make_port(accounts, brokers), "regime": RegimePortImpl(settings)},
         queue=QueueState(kinds=jobq.kinds_of([FEATURE])),
     )
 
@@ -423,3 +424,19 @@ def test_approve_execute_skips_when_decision_changed_after_request(
     res = _result(conn, req["id"])
     assert req["status"] == "error" and "결정이 HOLD" in res["error"]
     assert brokers["paper-main"].orders == []
+
+
+def test_approval_queue_checks_regime_after_enqueue_despite_decision_source_change(
+    daemon_deps, pending_approval, web_client, conn, brokers
+):
+    # 승인 지문에 고정된 일반 매수는 같은 종목의 결정 행이 헤지로 덮여도 예외가 아니다.
+    assert _patch(web_client, pending_approval, {"action": "approve"}).status_code == 202
+    conn.execute("UPDATE decisions SET source='hedge' WHERE id=?",
+                 (_approval(conn, pending_approval)["decision_id"],))
+    conn.commit()
+    control.delete_flag(conn, "regime:KR")
+    queue_tick(daemon_deps, lanes=FAST)
+    result = _result(conn, _requests(conn)[0]["id"])
+    assert not result["ok"] and result["status"] == "pending" and "국면" in result["error"]
+    assert _approval(conn, pending_approval)["decided_by"] is None
+    assert not brokers["paper-main"].orders

@@ -1207,4 +1207,19 @@ def test_position_query_failure_counts_as_blind(conn, settings):
     ctx = _ctx(conn, settings, positions=[_pos(cur="63000")])
     ctx.exec.brokers["paper-main"].fail = {"get_positions"}
     r = monitor.monitor_once(ctx, market="KR", today=D)
-    assert r["unchecked"] == ["paper-main 보유 조회 실패"]  # 다른 계좌는 정상 점검
+    assert r["unchecked"] == ["paper-main 보유 조회 실패 (FAKE)"]  # 다른 계좌는 정상 점검
+
+
+def test_kis_delay_retains_reason_and_last_unchecked_time(conn, settings):
+    ctx = _ctx(conn, settings, positions=[_pos(cur="63000")])
+
+    def unavailable(market):
+        raise KisApiError("90020000", "합성 서비스 지연", "VTTS3012R")
+
+    ctx.exec.brokers["paper-main"].get_positions = unavailable
+    for _ in range(monitor.BLIND_TICKS):
+        result = monitor.monitor_once(ctx, market="KR", today=D)
+    flag = control.get_flag(conn, "monitor_blind:KR")
+    assert flag["last_at"] == ctx.exec.now().isoformat()
+    assert "90020000" in result["unchecked"][0] and "VTTS3012R" in result["unchecked"][0]
+    assert ctx.exec.brokers["paper-main"].orders == []

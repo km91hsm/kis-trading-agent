@@ -27,7 +27,6 @@ from pathlib import Path
 from typing import Any
 
 from trader.kernel.config import ConfigError
-from trader.kernel.execution.ledger import day_bounds
 from trader.kernel.ledger import runs
 from trader.kernel.platform import bundle, paths, procs
 from trader.kernel.platform import claude_bin as claude_bin_mod
@@ -35,6 +34,7 @@ from trader.kernel.registry.types import AgentDef, SessionKind
 from trader.kernel.session import agents as agents_mod
 from trader.kernel.session import calls, research_policy, usage
 from trader.kernel.session import scope as session_scope
+from trader.kernel.session.run_store import read_checkpoint
 
 logger = logging.getLogger("trader.session")
 
@@ -71,6 +71,7 @@ class SessionResult:
     fake: bool = False
     stages_written: list[str] = field(default_factory=list)
     result_text: str | None = None
+    run_id: int | None = None
 
 
 def is_fake() -> bool:
@@ -286,20 +287,19 @@ def run_claude(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess:
             signal.signal(signal.SIGTERM, old_handler)
 
 
-def _guard_repeated_timeouts(conn, spec: SessionSpec, kind: SessionKind, settings: Any) -> None:
+def _guard_repeated_timeouts(
+    conn, spec: SessionSpec, kind: SessionKind, settings: Any, outputs: list[tuple[Path, str]]
+) -> None:
     """같은 운영일 같은 종목이 타임아웃으로 `timeout_retry_max` 번 실패했으면 다시 띄우지 않는다 —
     600초씩 같은 종목을 반복하며 구독만 쓰던 문제(2026-10-29, 000660 3회). `kind.retry_guard` 를
     선언한 세션 종류만 막는다."""
     if conn is None or not kind.retry_guard or len(spec.tickers) != 1:
         return
     ticker = spec.tickers[0].get("ticker")
-    lo, hi = day_bounds(spec.date, spec.market)
-    n = conn.execute(
-        "SELECT COUNT(*) FROM agent_calls WHERE ticker = ? AND market = ? AND status = 'error' "
-        "AND error LIKE '세션 타임아웃%' AND created_at >= ? AND created_at < ?",
-        (ticker, spec.market, lo, hi),
-    ).fetchone()[0]
-    if n >= settings.llm.timeout_retry_max:
+    _, n = calls.ticker_failures(
+        conn, day=spec.date, market=spec.market, ticker=ticker, kind=kind.runs_kind
+    )
+    if n >= settings.llm.timeout_retry_max and (not outputs or output_error(kind, outputs)):
         raise PipelineError(f"{ticker} 오늘 세션 타임아웃 {n}회 — 오늘은 다시 띄우지 않습니다")
 
 
@@ -314,6 +314,7 @@ def _finish(
     duration_ms: int | None,
     error: str | None,
     num_turns: int | None = None,
+    run_result: dict | None = None,
 ) -> None:
     """agent_calls 행과 runs 행을 함께 닫는다."""
     calls.finish_call(
@@ -326,7 +327,7 @@ def _finish(
         error=error,
         num_turns=num_turns,
     )
-    runs.finish(conn, run_id, status, error=error)
+    runs.finish(conn, run_id, status, error=error, result=run_result)
 
 
 _LEGACY_LEAD = (
@@ -438,6 +439,7 @@ def run_session(
     claude_bin: Path | None = None,
     cancel: threading.Event | None = None,
     checkpoint_names: Sequence[str] = (),
+    allow_retry: bool = True,
 ) -> SessionResult:
     """LLM 세션(`_run_session_once`) + 토론 때문에 실패하면 같은 잡에서 한 번 다시 띄운다.
 
@@ -450,7 +452,7 @@ def run_session(
     kw = dict(agents=agents, runner=runner, claude_bin=claude_bin, cancel=cancel,
               checkpoint_names=checkpoint_names)  # fmt: skip
     result = _run_session_once(spec, kind, ctx, **kw)
-    if result.ok or (cancel is not None and cancel.is_set()):
+    if result.ok or not allow_retry or (cancel is not None and cancel.is_set()):
         return result
     failed = _codex_failed_research(ctx, spec, kind)
     incomplete = research_policy.INCOMPLETE in (result.error or "")
@@ -462,10 +464,26 @@ def run_session(
     else:
         logger.warning("토론이 비어 한 번 다시 띄웁니다(빠진 턴부터): %s", result.error)
     try:
-        return _run_session_once(spec, kind, ctx, **kw)
+        return _run_session_once(spec, kind, ctx, retry_of_run_id=result.run_id, **kw)
     except PipelineError as e:
         logger.warning("토론 실패 뒤 재실행 생략: %s", e)
         return result
+
+
+def output_error(kind: SessionKind, outputs: list[tuple[Path, str]]) -> str | None:
+    """도구가 저장한 완료 산출물을 검증한다. 원문·스키마 검증 오류의 입력값은 기록하지 않는다."""
+    for directory, stage in outputs:
+        try:
+            cp = read_checkpoint(directory, stage)
+            value = cp.get("data") if isinstance(cp, dict) else None
+            if isinstance(value, dict) and value and (
+                kind.validate_output is None or kind.validate_output(directory, value)
+            ):
+                continue
+        except (OSError, ValueError):
+            pass
+        return f"세션 완료 산출물 누락 또는 오류: {directory.name}/{stage}"
+    return None
 
 
 def _run_session_once(
@@ -478,6 +496,7 @@ def _run_session_once(
     claude_bin: Path | None = None,
     cancel: threading.Event | None = None,
     checkpoint_names: Sequence[str] = (),
+    retry_of_run_id: int | None = None,
 ) -> SessionResult:
     """LLM 세션 1회(`ctx` 는 `LaneContext`). 실패해도 체크포인트는 그대로 남아 재실행 시
     이어간다. 상한·감속·기동 전 단계 실패는 예외, 세션 실행 중 실패는 `ok=False` 결과."""
@@ -494,7 +513,6 @@ def _run_session_once(
         )
         if not ok:
             raise ThrottleBlocked(why or "구독 사용률 감속")
-        _guard_repeated_timeouts(conn, spec, kind, settings)
     extra_cap = (
         (kind.runs_kind, int(getattr(settings.llm, kind.extra_cap_key)))
         if kind.extra_cap_key
@@ -505,8 +523,15 @@ def _run_session_once(
             f"오늘 {extra_cap[0]} 세션 상한({extra_cap[1]})에 도달해 세션을 띄우지 않습니다"
         )
     research = []
-    if not fake and kind.research_targets is not None:
-        targets = list(kind.research_targets(ctx, spec))
+    targets = list(kind.research_targets(ctx, spec)) if kind.research_targets else []
+    # 새 번호가 필요한 재평가는 실행 전 폴더를 기준으로 기대 단계를 고정한다.
+    outputs = (
+        kind.output_targets(ctx, spec) if kind.output_targets
+        else [(directory, scope.completed_stage) for directory, scope in targets]
+    )
+    if not fake:
+        _guard_repeated_timeouts(conn, spec, kind, settings, outputs)
+    if not fake and targets:
         # v1(Codex 약세) 미완료 연구가 있는 세션은 통째로 레거시 2인 모드, 아니면 교차 토론
         version = research_policy.session_version(conn, targets)
         for directory, scope in targets:
@@ -544,13 +569,17 @@ def _run_session_once(
         assert call_id is not None  # fake 는 상한을 보지 않는다
         try:
             written = list(kind.fake(ctx, spec) or [])
+            if err := output_error(kind, outputs):
+                raise PipelineError(err)
         except Exception as e:  # noqa: BLE001 - FAKE 는 개발용 — 어떤 실패도 error 결과로 닫는다
             logger.warning("FAKE 세션 실패 %s: %s", spec.market, e)
             _finish(
                 conn, call_id, run_id, status="error", session_id="fake", cost=0.0,
                 duration_ms=elapsed_ms(), error=str(e),
             )  # fmt: skip
-            return SessionResult(ok=False, session_id="fake", fake=True, error=str(e))
+            return SessionResult(
+                ok=False, session_id="fake", fake=True, error=str(e), run_id=run_id
+            )
         _finish(
             conn, call_id, run_id, status="ok", session_id="fake", cost=0.0,
             duration_ms=elapsed_ms(), error=None,
@@ -562,6 +591,7 @@ def _run_session_once(
             duration_ms=elapsed_ms(),
             fake=True,
             stages_written=written,
+            run_id=run_id,
         )
 
     cwd: Path | None = None
@@ -650,7 +680,9 @@ def _run_session_once(
             conn, call_id, run_id, status="error", session_id=session_id, cost=None,
             duration_ms=elapsed_ms(), error=err,
         )  # fmt: skip
-        return SessionResult(ok=False, session_id=session_id, error=err, duration_ms=elapsed_ms())
+        return SessionResult(
+            ok=False, session_id=session_id, error=err, duration_ms=elapsed_ms(), run_id=run_id
+        )
 
     # 교차 토론 연구마다 Codex 두 턴씩 라운드 수만큼 더 걸린다 — 연구별 연장을 더한다
     timeout = settings.llm.timeout_for(kind.timeout_key) + sum(
@@ -693,26 +725,41 @@ def _run_session_once(
         except Exception:  # noqa: BLE001 - 사용률은 부가 정보 — 세션 결과를 막지 않는다
             logger.warning("사용률 기록 실패", exc_info=True)
     try:
+        validation_error = None
         if not data.get("is_error") and proc.returncode == 0:
             for directory, scope, policy in research:
                 if policy["enabled"]:
-                    if err := research_policy.completion_error(conn, settings, directory, scope):
-                        return fail(err)
-        return _finish_session(conn, call_id, run_id, spec, data, proc, session_id, elapsed_ms)
+                    validation_error = research_policy.completion_error(
+                        conn, settings, directory, scope
+                    )
+                    if validation_error:
+                        break
+            validation_error = validation_error or output_error(kind, outputs)
+        retry_result = None
+        if retry_of_run_id is not None:
+            retry_result = {
+                "retry_of_run_id": retry_of_run_id,
+                "retry_mode": "with_codex" if codex_required else "claude_only",
+            }
+        return _finish_session(
+            conn, call_id, run_id, spec, data, proc, session_id, elapsed_ms, retry_result,
+            validation_error,
+        )
     except Exception as e:  # noqa: BLE001 - 결과 처리 중 예외에도 running 행을 남기지 않는다
         logger.exception("세션 결과 처리 실패 %s", spec.market)
         return fail(f"세션 결과 처리 실패: {type(e).__name__}: {e}")
 
 
 def _finish_session(
-    conn, call_id, run_id, spec: SessionSpec, data: dict, proc, session_id: str, elapsed_ms
+    conn, call_id, run_id, spec: SessionSpec, data: dict, proc, session_id: str, elapsed_ms,
+    retry_result: dict | None, validation_error: str | None,
 ) -> SessionResult:
     cost = data.get("total_cost_usd")
     duration = elapsed_ms()  # claude 의 duration_ms 는 마지막 턴 기준이라 파이썬 측 측정값을 쓴다
     sid = str(data.get("session_id") or session_id)
-    is_error = bool(data.get("is_error")) or proc.returncode != 0
+    is_error = bool(validation_error) or bool(data.get("is_error")) or proc.returncode != 0
     result_text = str(data.get("result", ""))
-    error = result_text[:500] if is_error else None
+    error = validation_error or (result_text[:500] if is_error else None)
     _finish(
         conn,
         call_id,
@@ -723,6 +770,7 @@ def _finish_session(
         duration_ms=duration,
         error=error,
         num_turns=data.get("num_turns"),
+        run_result=None if is_error else retry_result,
     )
     logger.info(
         "세션 %s %s: %s cost=%s dur=%sms",
@@ -740,4 +788,5 @@ def _finish_session(
         num_turns=data.get("num_turns"),
         error=error,
         result_text=result_text,
+        run_id=run_id,
     )

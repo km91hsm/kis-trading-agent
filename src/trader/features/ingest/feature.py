@@ -1,6 +1,7 @@
 """ingest 기능 선언."""
 
 from trader.features.ingest.cli import ingest_app
+from trader.features.ingest.fulltext import JOBS as FULLTEXT_JOBS
 from trader.features.ingest.health import AREA as HEALTH
 from trader.features.ingest.job import JOB, QUEUE_KINDS, SAVETICKER_SYNC
 from trader.features.ingest.migrations import MIGRATIONS
@@ -15,7 +16,7 @@ FEATURE = Feature(
     tier="service",
     sections=(*SECTIONS, SCHEDULE_SECTION, *UNIVERSE_SECTIONS, *SECTOR_SECTIONS),
     migrations=MIGRATIONS,
-    jobs=(JOB, SAVETICKER_SYNC),
+    jobs=(JOB, SAVETICKER_SYNC, *FULLTEXT_JOBS),
     queue_kinds=QUEUE_KINDS,
     cli=ingest_app,
     ports=(PORT,),

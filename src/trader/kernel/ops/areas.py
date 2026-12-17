@@ -9,7 +9,7 @@ from datetime import timedelta
 from trader.kernel.broker import rate_store
 from trader.kernel.config.market_hours import market_close
 from trader.kernel.config.time import MARKET_TZ
-from trader.kernel.daemon.activity import recent_errors
+from trader.kernel.daemon.activity import interval_kinds, outcome_for, recent_errors
 from trader.kernel.daemon.heartbeat import read_status
 from trader.kernel.execution.ledger import day_bounds, pending_approvals
 from trader.kernel.execution.types import dead_status_sql
@@ -27,7 +27,7 @@ STUCK_AFTER = timedelta(hours=3)
 
 def check_jobs(ctx: OpsContext) -> list[Item]:
     out: list[Item] = []
-    st = read_status(ctx.state, ctx.now, list(ctx.jobs))
+    st = read_status(ctx.state, ctx.now, list(ctx.jobs) or None)
     if not st["alive"]:
         text = "데몬이 꺼져 있어요 (daemon.lock 없음·pid 사망)"
         out.append(Item("jobs.daemon", "critical", text, link="/system#daemon"))
@@ -40,7 +40,7 @@ def check_jobs(ctx: OpsContext) -> list[Item]:
                 link="/system#daemon",
             )
         )
-    missed = [j["id"] for j in st["jobs"] if j.get("last_status") == "missed"]
+    missed = [j["id"] for j in st["jobs"] if ctx.jobs and j.get("last_status") == "missed"]
     if missed:
         out.append(
             Item(
@@ -63,17 +63,32 @@ def check_jobs(ctx: OpsContext) -> list[Item]:
                 count=len(stuck),
             )
         )
-    counts = recent_errors(ctx.conn, ctx.now)
+    interval = interval_kinds(ctx.features)
+    if (st["alive"] and st["age_s"] is not None and not st["stale"]
+            and st["pid"] == st["heartbeat_pid"]):
+        failed_jobs = [
+            j["id"] for j in st["jobs"] if j["kind"] in interval
+            and outcome_for(j["last_status"], j["last_error"]) == "failed"
+        ]
+        if failed_jobs:
+            out.append(Item(
+                "jobs.interval_error", "warning",
+                f"최근 실행에 실패한 주기 작업 {len(failed_jobs)}개 · {', '.join(failed_jobs)}",
+                link="/system#daemon", count=len(failed_jobs),
+            ))
+    counts = recent_errors(ctx.conn, ctx.now, interval)
     n = counts["total"]
     if n:
+        periodic = sum(counts["interval_failures"].values())
+        other = counts["failed"] - periodic
         out.append(
             Item(
                 "jobs.errors",
-                "warning" if counts["failed"] >= 3 else "watch",
-                f"24시간 오류 이력 {n}건 · 확인 필요 {counts['failed']}건 · "
-                f"후속 정상 실행 {counts['followed_by_success']}건 · "
-                f"종료 요청 중단 {counts['interrupted']}건"
-                " — 대상 범위 미확인 이력은 확인 필요에 포함, 현재 장애·원인 해결 여부는 별도 확인",
+                "warning" if other >= 3 else "watch",
+                f"24시간 오류 이력 {n}회 · 주기 작업 {periodic}회 · "
+                f"그 외 후속 성공 미확인 {other}회 · "
+                f"후속 성공 확인 {counts['followed_by_success']}회 · "
+                f"종료 요청 중단 {counts['interrupted']}회",
                 link="/system#jobs",
                 count=n,
             )

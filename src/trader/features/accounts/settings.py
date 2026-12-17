@@ -40,6 +40,8 @@ class Account(BaseModel):
     credentials: str | None = None
     # 계좌 자산군: stock 은 현물 파이프라인, fo 는 선물옵션 레인. `split_accounts` 로 가른다
     asset: Asset = "stock"
+    # 관리 화면·CLI가 새로 등록한 계좌의 원장 표시 경계. 기존 수동 설정은 값이 없다.
+    registered_at: str | None = None
 
     @model_validator(mode="after")
     def _fo_markets(self):

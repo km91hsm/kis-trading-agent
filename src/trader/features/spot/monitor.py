@@ -237,7 +237,8 @@ def monitor_once(ctx: MonitorContext, *, market: str, today: date) -> dict:
             positions = broker.get_positions(market)
         except (KisApiError, ValueError) as e:
             logger.warning("보유 조회 실패 %s: %s", account.id, e)
-            result.setdefault("unchecked", []).append(f"{account.id} 보유 조회 실패")
+            detail = f" ({e.diagnostic})" if isinstance(e, KisApiError) else ""
+            result.setdefault("unchecked", []).append(f"{account.id} 보유 조회 실패{detail}")
             continue
         for pos in positions:
             leg_qty = scalp_legs.get((account.id, pos.ticker), 0)
@@ -268,11 +269,12 @@ def _track_blind(ctx: MonitorContext, market: str, unchecked: list[str]) -> None
         if cur:
             control.set_flag(ex.conn, key, {})
         return
+    at = ex.now().isoformat()
     count = int(cur.get("count") or 0) + 1
     control.set_flag(
         ex.conn,
         key,
-        {"count": count, "since": cur.get("since") or ex.now().isoformat(), "what": unchecked},
+        {"count": count, "since": cur.get("since") or at, "last_at": at, "what": unchecked},
     )
     if count == BLIND_TICKS:
         core.notify_quietly(

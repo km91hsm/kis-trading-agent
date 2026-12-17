@@ -154,9 +154,9 @@ def _secs(now: datetime, iso: str | None) -> int | None:
         return None
 
 
-def read_status(state_dir: Path, now: datetime, schedule_jobs: list[Any]) -> dict:
+def read_status(state_dir: Path, now: datetime, schedule_jobs: list[Any] | None) -> dict:
     """잠금(pid 생존) + 하트비트 + 잡 정의를 합친다. 데몬이 없어도 잡 예정표는 나온다.
-    `schedule_jobs` 는 id·kind·market·cron·interval_s 를 가진 객체(ScheduledJob)."""
+    `schedule_jobs` 는 ScheduledJob 목록. None 이면 하트비트가 가진 작업을 조회한다."""
     lock = _read_json(state_dir / LOCK_NAME) or {}
     hb = _read_json(state_dir / FILE_NAME) or {}
     try:
@@ -169,23 +169,22 @@ def read_status(state_dir: Path, now: datetime, schedule_jobs: list[Any]) -> dic
     hb_pid = hb.get("pid")
     age = _secs(now, hb.get("updated_at"))
     hb_jobs = hb.get("jobs") if isinstance(hb.get("jobs"), dict) else {}
-    jobs = []
-    for j in schedule_jobs:
-        rec = hb_jobs.get(j.id) or {}
-        jobs.append(
-            {
-                "id": j.id,
-                "kind": j.kind,
-                "market": j.market,
-                "cron": j.cron,
-                "interval_s": j.interval_s,
-                "last_start": rec.get("last_start"),
-                "last_end": rec.get("last_end"),
-                "last_status": rec.get("last_status"),
-                "last_error": rec.get("last_error"),
-                "next_run": rec.get("next_run"),
-            }
-        )
+    if schedule_jobs is None:
+        jobs = [
+            {"id": ident, "kind": rec.get("kind"), "market": rec.get("market"),
+             "cron": None, "interval_s": None}
+            for ident, rec in hb_jobs.items() if isinstance(rec, dict)
+        ]
+    else:
+        jobs = [
+            {"id": j.id, "kind": j.kind, "market": j.market, "cron": j.cron,
+             "interval_s": j.interval_s} for j in schedule_jobs
+        ]
+    for j in jobs:
+        rec = hb_jobs.get(j["id"])
+        rec = rec if isinstance(rec, dict) else {}
+        for key in ("last_start", "last_end", "last_status", "last_error", "next_run"):
+            j[key] = rec.get(key)
     return {
         "alive": alive,
         "pid": lock_pid if alive else None,

@@ -389,3 +389,68 @@ def test_rate_limiter_keeps_headroom_under_the_kis_limit():
     now[0] = 1.02  # 1초는 지났지만 창(RATE_WINDOW_S)은 아직
     rl.acquire()
     assert slept and abs(now[0] - RATE_WINDOW_S) < 1e-6
+
+
+@pytest.mark.parametrize("name", ["OVS_BALANCE", "OVS_CCLD_US"])
+def test_paper_service_delay_retries_read_once(paper_client, respx_mock, monkeypatch, name):
+    from trader.kernel.broker.tr_ids import path
+
+    waits = []
+    monkeypatch.setattr(paper_client, "_sleep", waits.append)
+    delay = httpx.Response(200, json={"rt_cd": "1", "msg_cd": "90020000", "msg1": "합성 지연"})
+    route = respx_mock.get(PAPER + path(name)).mock(
+        side_effect=[delay, ok({"x": "1"}), delay, delay]
+    )
+    assert paper_client.get(path(name), name, {})["output"] == {"x": "1"}
+    with pytest.raises(KisApiError) as err:
+        paper_client.get(path(name), name, {})
+    assert err.value.msg_cd == "90020000" and route.call_count == 4
+    assert waits == [0.5, 0.5]
+
+
+def test_paper_service_delay_never_resubmits_order(paper_client, respx_mock):
+    from trader.kernel.broker.tr_ids import path
+
+    name = "OVS_ORDER_SELL_US"
+    route = respx_mock.post(PAPER + path(name)).mock(
+        return_value=httpx.Response(
+            200, json={"rt_cd": "1", "msg_cd": "90020000", "msg1": "합성 지연"}
+        )
+    )
+    with pytest.raises(KisApiError):
+        paper_client.post(path(name), name, {})
+    assert route.call_count == 1
+
+
+def test_paper_service_delay_after_rate_limit_uses_remaining_budget(
+    paper_client, respx_mock, monkeypatch
+):
+    from trader.kernel.broker.tr_ids import path
+
+    monkeypatch.setattr(paper_client, "_sleep", lambda _: None)
+    name = "OVS_CCLD_US"
+    route = respx_mock.get(PAPER + path(name)).mock(
+        side_effect=[
+            httpx.Response(500, json={"rt_cd": "1", "msg_cd": "EGW00215"}),
+            httpx.Response(200, json={"rt_cd": "1", "msg_cd": "90020000"}),
+            ok({"x": "1"}),
+        ]
+    )
+    assert paper_client.get(path(name), name, {})["output"] == {"x": "1"}
+    assert route.call_count == 3
+
+
+@pytest.mark.parametrize("name, rows", [("OVS_BALANCE", "output1"), ("OVS_CCLD_US", "output")])
+def test_strict_read_rejects_missing_rows_on_later_page(paper_client, respx_mock, name, rows):
+    from trader.kernel.broker.tr_ids import path
+
+    respx_mock.get(PAPER + path(name)).mock(
+        side_effect=[
+            httpx.Response(
+                200, headers={"tr_cont": "M"}, json={"rt_cd": "0", rows: [{"pdno": "SYN"}]}
+            ),
+            httpx.Response(200, json={"rt_cd": "0"}),
+        ]
+    )
+    with pytest.raises(KisApiError, match="INCOMPLETE"):
+        paper_client.get_pages(path(name), name, {}, output_key=rows, strict=True)

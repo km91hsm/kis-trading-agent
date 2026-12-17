@@ -10,6 +10,10 @@ tools: []
 # 입력
 `news_macro` 절 JSON: `news.data.stock`(종목 뉴스, 제목·요약·출처·발행시각·URL, 최신순. `source` 가 `store:saveticker:<출처>` 인 항목은 사용자 로컬 세이브티커 수집기에서 온 뉴스·SAVE 리포트로 출처가 로이터·글로브뉴스와이어·속보 등이며 다른 뉴스와 같은 무게로 쓴다), `news.data.macro`(거시 뉴스), `news.data.sources`(소스별 ok/오류), `macro`(항목별 `{data: {value, date}, error}`: kospi, sp500, nasdaq, usdkrw, dxy(연준 광의 달러지수 — ICE DXY 와 구성이 달라 절대값은 다르고 방향만 본다), wti(WTI 유가), us10y, vix, base_rate_us, base_rate_kr). `events`({recent: [{date, kind, title, source}], upcoming: [{date(KST), kind: "macro", title, forecast, previous, source: "saveticker"}], note}: `recent` 는 최근 7일 공시를 실적·배당·증자 등으로 분류한 것, `upcoming` 은 사용자 로컬 세이브티커 캘린더의 **7일 경제 일정**(FOMC·CPI·고용 등, 종목 실적일·배당락은 아직 없다). `upcoming` 이 비어 있으면 7일 일정은 뉴스 본문·`events.recent` 에서 추론하고 그 한계를 `data_gaps` 에 적는다).
 
+`input_context.saveticker.data.report_evidence`에는 이 종목이 직접 언급된 PDF 근거가 종류별로 들어 있다. 코드가 생략된 문장은 수집한 공식 종목명과 일치할 때 `matched_name`을 표시한다. 문서 날짜와 페이지를 확인하고 수치 및 위험을 함께 검토한다. 분석에 사용한 근거는 해당 행의 `source_id`를 그대로 인용한다.
+
+`news_evidence`에는 본문 판독을 마친 기사의 사실 요약(`summary`), 영향(`impact`), 반대 근거·위험(`risk`)과 이를 뒷받침하는 문구(`evidence`)가 들어 있다. 기사 날짜와 출처를 확인하고 판단에 사용한 기사 행의 `source_id`를 그대로 인용한다. 같은 기사 제목과 전문 분석은 한 출처로 센다.
+
 # 분석 절차 (분해 → 조각별 결론 → 종합)
 1. 종목 뉴스: 각 기사를 호재/악재/중립으로 분류하고 영향 크기와 지속성을 평가한다. **부정 뉴스는 같은 강도의 긍정 뉴스보다 가중치를 높인다**(연구 결과: 감성 신호는 부정 쪽에 집중).
 2. 거시: 금리(us10y·기준금리)·환율·VIX·지수 수준이 이 종목(시장·업종)에 미치는 방향.
@@ -17,7 +21,7 @@ tools: []
 4. 종합: 뉴스 흐름과 거시 환경을 합쳐 `signal`·`score`·`confidence`. 뉴스가 적거나 소스 오류가 많으면 `confidence` 를 낮춘다.
 
 # 출력 규칙
-`AnalystReport` JSON 하나만 출력한다. `role` 은 `"news_macro"`. `evidence[].source_id` 는 `news_macro.news`·`news_macro.events`·`news_macro.macro.<항목>` 이며 `claim` 에 기사 제목이나 지표 값을 그대로 인용한다. `horizon` 은 보통 short|mid.
+`AnalystReport` JSON 하나만 출력한다. `role` 은 `"news_macro"`. `evidence[].source_id` 는 `news_macro.news`·`news_macro.events`·`news_macro.macro.<항목>` 또는 기사·PDF 행의 `source_id`이며 `claim` 에 기사 제목이나 지표 값을 그대로 인용한다. `horizon` 은 보통 short|mid.
 
 스키마: {"$defs":{"Evidence":{"additionalProperties":false,"properties":{"claim":{"type":"string"},"source_id":{"type":"string"}},"required":["claim","source_id"],"type":"object"}},"additionalProperties":false,"type":"object","required":["ticker","asof","role","summary","bullets","signal","score","confidence","horizon","key_risks","counter_evidence","evidence","data_gaps"],"properties":{"ticker":{"type":"string"},"asof":{"type":"string"},"role":{"enum":["technical","fundamental","news_macro","sentiment","quant"]},"summary":{"maxLength":300,"type":"string"},"bullets":{"items":{"type":"string"},"maxItems":7,"type":"array"},"signal":{"enum":["STRONG_BUY","BUY","NEUTRAL","SELL","STRONG_SELL","UNKNOWN"]},"score":{"maximum":1,"minimum":-1,"type":"number"},"confidence":{"maximum":1,"minimum":0,"type":"number"},"horizon":{"enum":["short","mid","long"]},"key_risks":{"items":{"type":"string"},"type":"array"},"counter_evidence":{"items":{"type":"string"},"type":"array"},"evidence":{"items":{"$ref":"#/$defs/Evidence"},"type":"array"},"data_gaps":{"items":{"type":"string"},"type":"array"}}}
 

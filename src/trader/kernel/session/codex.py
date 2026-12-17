@@ -5,14 +5,16 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import tempfile
 import time
-from datetime import datetime
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-from trader.kernel.config import KST, CodexDebateSettings
-from trader.kernel.execution.ledger import day_bounds
+from trader.kernel.config import CodexDebateSettings
 from trader.kernel.platform.codex_bin import child_env, find_codex
 from trader.kernel.session.schemas import DebateTurn
 
@@ -106,8 +108,33 @@ _FORBIDDEN = {
 }
 
 
+DOCUMENT_EXIT_CODES = {
+    "인증 거부": "model_auth",
+    "접근 권한 거부": "model_permission",
+    "사용 한도 도달": "model_quota",
+    "요청 빈도 제한": "model_rate_limit",
+    "출력 스키마 거부": "model_schema",
+    "모델 선택 오류": "model_selection",
+    "CLI 실행 옵션 오류": "model_options",
+    "연결 실패": "model_connection",
+}
+
+
 class CodexError(RuntimeError):
     pass
+
+
+class CodexBudgetExceeded(CodexError):
+    """호출을 시작하기 전에 공용 일일 상한이나 사용률 조절이 적용됐다."""
+
+
+class CodexExitError(CodexError):
+    """정제된 CLI 종료 사유. 공급자 응답은 예외에 보관하지 않는다."""
+
+    def __init__(self, returncode: int, reason: str | None):
+        self.reason = reason
+        message = f"Codex 비정상 종료(exit={returncode})"
+        super().__init__(f"{message} · {reason}" if reason else message)
 
 
 def canonical(value: Any) -> str:
@@ -134,7 +161,10 @@ def sanitize(data: dict) -> dict:
     return clean({k: v for k, v in data.items() if k in _ALLOWED})
 
 
-def command(bin_path: Path, schema: Path, output: Path, cfg: CodexDebateSettings) -> list[str]:
+def command(
+    bin_path: Path, schema: Path, output: Path, cfg: CodexDebateSettings, *,
+    images: tuple[Path, ...] = (), chatgpt_only: bool = False,
+) -> list[str]:
     cmd = [
         str(bin_path),
         "exec",
@@ -164,7 +194,69 @@ def command(bin_path: Path, schema: Path, output: Path, cfg: CodexDebateSettings
         cmd += ["-c", override]
     if cfg.model:
         cmd += ["--model", cfg.model]
+    if images or chatgpt_only:
+        cmd += ["-c", 'forced_login_method="chatgpt"']
+    for image in images:
+        cmd += ["--image", str(image)]
     return [*cmd, "-"]
+
+
+_EXIT_REASONS = (
+    ("인증 거부", ("401 unauthorized", "invalid_api_key", "token_expired", "refresh_token_reused")),
+    ("접근 권한 거부", ("403 forbidden", "permission_denied")),
+    ("사용 한도 도달", ("usage_limit_reached", "insufficient_quota", "hit your usage limit")),
+    ("요청 빈도 제한", ("429 too many requests", "rate_limit_exceeded")),
+    ("출력 스키마 거부", ("invalid_json_schema", "invalid schema for response_format")),
+    ("모델 선택 오류", ("model_not_found", "unsupported_model")),
+    ("CLI 실행 옵션 오류", ("unexpected argument", "unrecognized option", "unknown variant")),
+    ("연결 실패", ("workspace routing discovery failed", "connection refused",
+                 "error sending request", "connection timed out")),
+)
+
+
+def _exit_reason(stdout: str, stderr: str) -> str | None:
+    """CLI 실패 이벤트와 진단 출력을 고정된 사유로 변환한다. 공급자의 원문은 보관하지 않는다."""
+    def classify(message: str) -> str | None:
+        text = message.casefold()
+        return next((label for label, markers in _EXIT_REASONS
+                     if any(marker in text for marker in markers)), None)
+
+    for line in reversed(stdout.splitlines()):
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict) or event.get("type") not in ("turn.failed", "error"):
+            continue
+        error = event.get("error") or event
+        if isinstance(error, dict):
+            return classify(f"{error.get('code', '')} {error.get('message', '')}")
+        return None
+    # stdout에 실패 이벤트가 없을 때만 stderr의 마지막 오류를 쓴다. 앞선 경고는 무시한다.
+    for line in reversed(stderr.splitlines()):
+        if re.search(r"(?:^|\s)error[:\s]", line, re.IGNORECASE):
+            return classify(line)
+    return None
+
+
+_PUBLIC_ERROR = re.compile(
+    r"(?:Codex 비정상 종료\(exit=-?[0-9]{1,10}\)(?: · (?:"
+    + "|".join(re.escape(reason) for reason, _ in _EXIT_REASONS)
+    + r"))?|Codex 일일 호출 상한\([0-9]{1,5}\) 소진|Codex 최종 JSON 출력이 없습니다"
+    r"|Codex 사용률 조절 한도 도달|Codex 문서 연구 호출 실패|Codex 정책 평가 호출 실패"
+    r"|Codex 턴 side/round 불일치|Codex 토론 규칙 검증 실패"
+    r"|Codex 실패: (?:TimeoutExpired|SessionCancelled|CodexNotFound|ValidationError|OSError"
+    r"|FileNotFoundError|PermissionError|UnicodeDecodeError|JSONDecodeError))"
+    r"(?: \(단계: (?:실행 준비|실행|출력 읽기|출력 스키마 검증|근거 정규화|토론 규칙 검증"
+    r"|사용량 파싱|성공 기록)\))?"
+)
+
+
+def public_error(value: str | None) -> str | None:
+    """구버전이 기록한 검증 오류에는 연구 자료 원문이 섞일 수 있다."""
+    if value is None or _PUBLIC_ERROR.fullmatch(value):
+        return value
+    return "Codex 오류 · 상세 원인 미확인"
 
 
 def _usage(stdout: str) -> tuple[int | None, int | None]:
@@ -203,6 +295,155 @@ def output_schema() -> dict:
     return schema
 
 
+def execute_isolated(binary, schema_file, output, cfg, prompt, *, images=(), runner=None,
+                     cancel=None, chatgpt_only=False):
+    """격리한 임시 디렉터리에서 정해진 스키마로 호출한다. 오류에 공급자 원문을 담지 않는다."""
+    from trader.kernel.session.runner import run_claude
+
+    if os.environ.get("FAKE_CLAUDE") == "1":
+        raise CodexError("FAKE_CLAUDE에서는 실제 Codex를 실행할 수 없습니다")
+    cmd = command(binary, schema_file, output, cfg, images=images, chatgpt_only=chatgpt_only)
+    proc = (runner or run_claude)(
+        cmd, input=prompt, capture_output=True, encoding="utf-8", errors="replace",
+        env=child_env(binary), cwd=str(schema_file.parent), shell=False, timeout=cfg.timeout_s,
+        terminate_on_parent_signal=True, **({"cancel": cancel} if cancel is not None else {}),
+    )
+    if proc.returncode:
+        reason = _exit_reason(proc.stdout or "", proc.stderr or "")
+        raise CodexExitError(proc.returncode, reason)
+    return proc
+
+
+def _reserve_call(
+    conn, settings, *, now, model, policy_hash, input_hash, prompt_hash, schema_hash,
+    purpose: Literal["debate", "document", "policy"], limits=None,
+):
+    from trader.kernel.session import research_policy
+
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        # 사용률은 이미 읽은 관측만 쓴다. 운영일 사용 횟수·화면 설정과 원장 선점은
+        # 같은 쓰기 잠금 안에서 처리해 토론·문서 분석·정책 평가가 마지막 한 칸을 공유한다.
+        cap, _ = research_policy.call_cap(conn, settings)
+        error = None
+        if research_policy.calls_today(conn, now) >= cap:
+            error = f"Codex 일일 호출 상한({cap}) 소진"
+        elif not research_policy.usage_allowance(
+            conn, settings, now=now, limits=limits, probe=False
+        )[0]:
+            error = "Codex 사용률 조절 한도 도달"
+        cursor = conn.execute(
+            "INSERT INTO research_calls(provider,model,policy_hash,input_hash,prompt_hash,"
+            "schema_hash,status,error,counts_toward_cap,created_at,purpose) "
+            "VALUES('codex',?,?,?,?,?,?,?,?,?,?)",
+            (
+                model,
+                policy_hash,
+                input_hash,
+                prompt_hash,
+                schema_hash,
+                "error" if error else "running",
+                error,
+                int(error is None),
+                now.astimezone(UTC).isoformat(),
+                purpose,
+            ),
+        )
+    if error:
+        raise CodexBudgetExceeded(error)
+    return cursor.lastrowid
+
+
+@dataclass
+class DocumentReceipt:
+    """문서 내용 대신 검증된 결과 해시와 공급자의 토큰 수만 원장에 남긴다."""
+
+    result_hash: str | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+
+    def read_usage(self, stdout: str) -> None:
+        self.input_tokens, self.output_tokens = _usage(stdout)
+
+
+@contextmanager
+def document_call(
+    conn,
+    settings,
+    *,
+    model,
+    policy_hash,
+    input_hash,
+    prompt_hash,
+    schema_hash,
+    now: datetime | None = None,
+    purpose: Literal["document", "policy"] = "document",
+):
+    """문서 분석 또는 정책 평가 한 번을 선점하고 종료 시 연구 호출 원장을 갱신한다."""
+    from trader.kernel.session import research_policy
+
+    if purpose not in ("document", "policy"):
+        raise ValueError("문서 분석 또는 정책 평가 용도만 지정할 수 있습니다")
+    if os.environ.get("FAKE_CLAUDE") == "1":
+        raise CodexError("FAKE_CLAUDE에서는 실제 Codex를 실행할 수 없습니다")
+    if conn is None:
+        raise CodexError("Codex 연구 호출을 기록할 원장이 없습니다")
+    if not all(
+        re.fullmatch(r"[0-9a-f]{64}", h)
+        for h in (policy_hash, input_hash, prompt_hash, schema_hash)
+    ):
+        raise ValueError("연구 입력에는 SHA-256 해시가 필요합니다")
+    observed_at = now or datetime.now(UTC)
+    limits = None
+    if research_policy.throttle_enabled(conn, settings)[0]:
+        limits = research_policy.observe_codex_limits(settings, observed_at)
+    # 사용률 조회 도중 운영일이 바뀌면 실제 선점 시각의 상한을 사용한다.
+    call_id = _reserve_call(
+        conn,
+        settings,
+        now=now or datetime.now(UTC),
+        model=model,
+        policy_hash=policy_hash,
+        input_hash=input_hash,
+        prompt_hash=prompt_hash,
+        schema_hash=schema_hash,
+        purpose=purpose,
+        limits=limits,
+    )
+    start = time.monotonic()
+    receipt = DocumentReceipt()
+    error = None
+    try:
+        yield receipt
+        if receipt.result_hash is not None and not re.fullmatch(
+            r"[0-9a-f]{64}", receipt.result_hash
+        ):
+            raise ValueError("연구 결과에는 SHA-256 해시가 필요합니다")
+    except BaseException:
+        error = "Codex 정책 평가 호출 실패" if purpose == "policy" else "Codex 문서 연구 호출 실패"
+        raise
+    finally:
+        # 검증이 실패해도 실제 응답의 지문은 보존하고, 원문이나 잘못된 값은 배제한다.
+        candidate = receipt.result_hash
+        output_hash = candidate if isinstance(candidate, str) and re.fullmatch(
+            r"[0-9a-f]{64}", candidate
+        ) else None
+        with conn:
+            conn.execute(
+                "UPDATE research_calls SET status=?,error=?,turn_hash=?,duration_ms=?,"
+                "input_tokens=?,output_tokens=? WHERE id=?",
+                (
+                    "error" if error else "ok",
+                    error,
+                    output_hash,
+                    int((time.monotonic() - start) * 1000),
+                    receipt.input_tokens,
+                    receipt.output_tokens,
+                    call_id,
+                ),
+            )
+
+
 def run_turn(
     conn,
     *,
@@ -239,68 +480,24 @@ def run_turn(
     prompt = PROMPTS[side]
     schema = output_schema()
     input_hash, prompt_hash, schema_hash = digest(clean), digest(prompt), digest(schema)
-    lo, hi = day_bounds(now.astimezone(KST).date(), "KR")
-    # Reserve under one writer lock; quota rejections remain visible without consuming calls.
-    with conn:
-        conn.execute("BEGIN IMMEDIATE")
-        used = conn.execute(
-            "SELECT COALESCE(SUM(counts_toward_cap),0) FROM research_calls "
-            "WHERE provider='codex' AND created_at>=? AND created_at<?",
-            (lo, hi),
-        ).fetchone()[0]
-        from trader.kernel.session import research_policy  # 순환 import 회피(정책 → codex)
-
-        # 하루 호출 상한만 고정 정책 config 대신 실효값(화면 설정 우선)을 쓴다 — 운영 상한이라
-        # 바꾸면 진행 중 연구에도 바로 적용된다. timeout_s·model 은 고정 정책 그대로.
-        daily_cap, _ = research_policy.call_cap(conn, settings)
-        capped = used >= daily_cap
-        cap_error = f"Codex 일일 호출 상한({daily_cap}) 소진" if capped else None
-        cur = conn.execute(
-            "INSERT INTO research_calls(provider,model,policy_hash,input_hash,prompt_hash,"
-            "schema_hash,status,error,counts_toward_cap,created_at) "
-            "VALUES('codex',?,?,?,?,?,?,?,?,?)",
-            (
-                cfg.model,
-                policy_hash,
-                input_hash,
-                prompt_hash,
-                schema_hash,
-                "error" if capped else "running",
-                cap_error,
-                0 if capped else 1,
-                now.isoformat(),
-            ),
-        )
-        call_id = cur.lastrowid
-    if capped:
-        raise CodexError(cap_error)
+    call_id = _reserve_call(
+        conn, settings, now=now, model=cfg.model, policy_hash=policy_hash,
+        input_hash=input_hash, prompt_hash=prompt_hash, schema_hash=schema_hash,
+        purpose="debate",
+    )
     start = time.monotonic()
     stage = "실행 준비"
     try:
-        from trader.kernel.session.runner import run_claude
-
         binary = bin_path or find_codex(cfg.bin)
         with tempfile.TemporaryDirectory(prefix="trader-codex-") as temp:
             cwd = Path(temp)
             schema_file, output = cwd / "schema.json", cwd / "turn.json"
             schema_file.write_text(canonical(schema), encoding="utf-8")
-            cmd = command(binary, schema_file, output, cfg)
             stage = "실행"
-            proc = (runner or run_claude)(
-                cmd,
-                input=prompt + "\n" + canonical(clean),
-                capture_output=True,
-                encoding="utf-8",
-                errors="replace",
-                env=child_env(binary),
-                cwd=temp,
-                shell=False,
-                timeout=cfg.timeout_s,
-                terminate_on_parent_signal=True,
-                **({"cancel": cancel} if cancel is not None else {}),
+            proc = execute_isolated(
+                binary, schema_file, output, cfg, prompt + "\n" + canonical(clean),
+                runner=runner, cancel=cancel,
             )
-            if proc.returncode:
-                raise CodexError(f"Codex 비정상 종료(exit={proc.returncode})")
             stage = "출력 읽기"
             if not output.is_file():
                 raise CodexError("Codex 최종 JSON 출력이 없습니다")

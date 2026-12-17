@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.features.spot.conftest import T0, D, ectx, make_account
+from tests.features.spot.conftest import T0, D, ectx, make_account, seed_regime
 from tests.features.spot.helpers import ok_decision
 from trader.features.accounts import modes
 from trader.features.accounts.settings import to_broker_account
@@ -68,7 +68,12 @@ def _set_regime(conn, state, count=2):
         {
             "state": state,
             "count": count,
-            "signals": {"ma_below": True, "momentum_weak": count >= 2, "vol_high": count >= 3},
+            "asof": D.isoformat(),
+            "signals": {
+                "ma_below": count >= 1, "momentum_weak": count >= 2, "vol_high": count >= 3,
+                "close": 100, "ma": 110 if count else 100, "momentum": -0.1 if count >= 2 else 0,
+                "realized_vol": 0.3 if count >= 3 else 0, "vix": None,
+            },
         },
     )
 
@@ -171,18 +176,16 @@ def test_executor_blocks_buy_in_window_when_enabled(conn, project, settings, por
         assert any("권리 일정" in r for r in res[0]["reasons"]) is blocked
 
 
-def test_gate_defaults_to_bull_without_regime_port(project, conn, settings):
-    """regime 포트가 없으면(옛 테스트·포트 미조립) 국면 bull·킬스위치·블랙아웃 없음으로 본다 —
-    bear 플래그·켜진 킬스위치가 있어도 게이트는 그것을 모른다."""
+def test_gate_holds_ordinary_buy_without_enabled_regime_port(project, conn, settings):
+    """국면 판정이 켜진 상태에서 포트 조립이 누락돼도 일반 매수는 보류한다."""
     _set_regime(conn, "bear", 3)
     control.set_flag(conn, "killswitch", {"on": True, "reason": "합성", "accounts": None})
     ctx = _ctx({}, settings, conn)
     dec = Decision(**ok_decision())
     _ingest(conn, dec)
     paper = _paper(executor.execute(ctx, dec, date=D, market="KR", price=Decimal("70000")))
-    assert paper["approved"] and paper["qty"] == 14
-    assert not any("국면" in r or "킬스위치" in r for r in paper["reasons"])
-    assert "국면" not in (paper["note"] or "")
+    assert not paper["approved"] and paper["qty"] == 0
+    assert any("국면" in r and "보류" in r for r in paper["reasons"])
     assert excluded_tickers(settings, None, "KR") == frozenset()
 
 
@@ -192,6 +195,7 @@ def test_killswitch_trip_cancels_open_buys_but_keeps_hedge_and_rejects_new_buy(
     """잔고를 볼 때 누적 손실이 한도를 넘으면 킬스위치가 켜지고(그 계좌만), 실제 실행(dry-run 아님)
     이면 그 계좌·시장의 당일 미체결 BUY 를 거두되 헤지 ETF 는 남긴다. 새 일반 BUY 는 거부."""
     ctx = _ctx(ports, settings, conn)
+    seed_regime(conn, settings)
     paper_b = ctx.brokers["paper-main"]
     dec = Decision(**ok_decision())
     _ingest(conn, dec)
@@ -221,6 +225,7 @@ def test_killswitch_trip_cancels_open_buys_but_keeps_hedge_and_rejects_new_buy(
 
 def _pending_approval(ctx, conn, ticker="005930"):
     """approve 모드 계좌의 BUY 승인 요청 1건을 만든다(합성)."""
+    seed_regime(conn, ctx.settings)
     modes.set_account_mode(conn, ctx.accounts[0], "approve")
     dec = Decision(**ok_decision(ticker=ticker))
     _ingest(conn, dec)
@@ -303,6 +308,7 @@ def test_manual_off_blocks_add_and_approval_but_leaves_hedge(project, conn, sett
 
 
 def test_manual_on_approval_rechecks_reduced_position_limit(project, conn, settings, ports):
+    seed_regime(conn, settings)
     ctx = _ctx(ports, settings, conn)
     modes.set_account_mode(conn, ctx.accounts[0], "approve")
     dec = Decision(**ok_decision(target_weight=0.2))
@@ -320,6 +326,7 @@ def test_approval_recheck_counts_order_after_operating_day_changes(project, conn
     aid = _pending_approval(ctx, conn)
     a = xledger.get_approval(conn, aid)
     ctx.now = lambda: T0 + timedelta(days=1)
+    seed_regime(conn, settings, ctx.now())
     ctx.settings = ctx.settings.model_copy(update={"risk": ctx.settings.risk.model_copy(
         update={"max_position_pct": 0.05})})
     why = executor._approval_recheck(ctx)(a, a["order"])
@@ -351,6 +358,7 @@ def test_manual_on_expires_without_allowing_next_day_bear(project, conn, setting
 
 
 def test_manual_on_respects_two_equity_position_cap(project, conn, settings, ports):
+    seed_regime(conn, settings)
     positions = [Position(ticker=t, market="KR", qty=1, avg_price=Decimal("70000"),
                           current_price=Decimal("70000"), eval_amount=Decimal("70000"),
                           pnl_pct=0.0) for t in ("000660", "035420")]
@@ -375,6 +383,7 @@ def test_manual_policy_does_not_remove_existing_other_lane_approval_checks(
 
 
 def _three_positions_ctx(ports, settings, conn):
+    seed_regime(conn, settings)
     positions = [Position(ticker=t, market="KR", qty=1, avg_price=Decimal("70000"),
                           current_price=Decimal("70000"), eval_amount=Decimal("70000"),
                           pnl_pct=0.0) for t in ("005930", "000660", "035420")]
@@ -426,3 +435,122 @@ def test_manual_on_existing_over_count_add_is_blocked_at_approval(
     result = executor.approve(ctx, paper["approval_id"])
     assert not result["ok"] and "종목 수" in result["error"]
     assert ctx.brokers["paper-main"].orders == []
+
+
+@pytest.mark.parametrize("action", ["BUY", "ADD"])
+@pytest.mark.parametrize("mode", ["AUTO", "RISK_ON"])
+@pytest.mark.parametrize("fault", ["missing", "stale", "short", "failed"])
+def test_ordinary_buy_holds_when_regime_is_unavailable(conn, settings, ports, action, mode, fault):
+    ctx = _ctx(ports, settings, conn)
+    _set_regime(conn, "bull", 0)
+    if fault == "missing":
+        control.delete_flag(conn, "regime:KR")
+    elif fault == "stale":
+        ctx.now = lambda: T0 + timedelta(days=1)
+    elif fault == "failed":
+        regime.record_failure(conn, "KR", "합성 오류")
+    else:
+        row = regime.load(conn, "KR")
+        row["signals"]["ma"] = None
+        control.set_flag(conn, "regime:KR", row)
+    if mode == "RISK_ON":
+        from trader.features.regime import policy
+
+        policy.save(conn, "KR", mode, "합성 점검", now=ctx.now(), actor="test")
+    dec = Decision(**ok_decision(action=action))
+    _ingest(conn, dec)
+    result = _paper(executor.execute(
+        ctx, dec, date=D, market="KR", price=Decimal("70000"), dry_run=False
+    ))
+    assert not result["approved"] and result["qty"] == 0
+    assert any("국면" in reason and "보류" in reason for reason in result["reasons"])
+    assert result["approval_id"] is None and not ctx.brokers["paper-main"].orders
+
+
+@pytest.mark.parametrize("mode", ["AUTO", "RISK_ON"])
+def test_buy_approval_waits_for_regime_recovery(conn, settings, ports, mode):
+    ctx = _ctx(ports, settings, conn)
+    aid = _pending_approval(ctx, conn)
+    if mode == "RISK_ON":
+        _manual(conn, mode)
+    regime.record_failure(conn, "KR", "합성 오류")
+    result = executor.approve(ctx, aid)
+    assert not result["ok"] and result["status"] == "pending" and "국면" in result["error"]
+    assert xledger.get_approval(conn, aid)["status"] == "pending"
+    assert not ctx.brokers["paper-main"].orders
+    regime.update(conn, "KR", closes=[100] * 210, cfg=settings.hedge, today=D, now=T0)
+    assert executor.approve(ctx, aid)["ok"]
+    assert len(ctx.brokers["paper-main"].orders) == 1
+
+
+@pytest.mark.parametrize("origin", ["hedge", "park", "scalp", "stop"])
+def test_regime_gap_does_not_block_other_origins(conn, settings, ports, origin):
+    position = Position(ticker="005930", market="KR", qty=1, avg_price=Decimal("70000"),
+                        current_price=Decimal("70000"), eval_amount=Decimal("70000"), pnl_pct=0)
+    stop = origin == "stop"
+    ctx = _ctx(ports, settings, conn, positions=[position] if stop else [])
+    control.delete_flag(conn, "regime:KR")
+    if stop:
+        control.set_flag(conn, "paused", True)
+    dec = Decision(
+        **ok_decision(action="SELL" if stop else "BUY", target_weight=0 if stop else 0.1)
+    )
+    _ingest(conn, dec)
+    result = _paper(executor.execute(
+        ctx, dec, date=D, market="KR", price=Decimal("70000"), dry_run=False,
+        is_hedge=origin == "hedge", is_park=origin == "park", is_stop_loss=stop,
+        scalp_leg="entry" if origin == "scalp" else None,
+    ))
+    assert result["approved"] and result["order"] is not None
+    assert len(ctx.brokers["paper-main"].orders) == 1
+
+
+def test_disabled_regime_allows_normal_buy_without_flag(conn, settings, ports):
+    ctx = _ctx(ports, _with_hedge(ports, settings, HedgeCfg(enabled=False)), conn)
+    control.delete_flag(conn, "regime:KR")
+    dec = Decision(**ok_decision())
+    _ingest(conn, dec)
+    result = _paper(executor.execute(
+        ctx, dec, date=D, market="KR", price=Decimal("70000"), dry_run=False
+    ))
+    assert result["approved"] and result["order"] is not None
+
+
+def test_regime_failed_before_reservation_blocks_order_even_without_other_buys(
+    conn, settings, ports, monkeypatch
+):
+    seed_regime(conn, settings)
+    ctx = _ctx(ports, settings, conn)
+    dec = Decision(**ok_decision())
+    _ingest(conn, dec)
+    original = executor.ExecKeyStore.claim_reserved
+
+    def after_refresh(store, *args, **kwargs):
+        regime.record_failure(conn, "KR", "합성 오류")
+        return original(store, *args, **kwargs)
+
+    monkeypatch.setattr(executor.ExecKeyStore, "claim_reserved", after_refresh)
+    result = _paper(executor.execute(
+        ctx, dec, date=D, market="KR", price=Decimal("70000"), dry_run=False
+    ))
+    assert not result["approved"] and any("보류" in reason for reason in result["reasons"])
+    assert conn.execute("SELECT COUNT(*) FROM buy_reservations").fetchone()[0] == 0
+    assert not ctx.brokers["paper-main"].orders
+
+
+def test_approval_holds_if_regime_refresh_fails_during_balance_read(
+    conn, settings, ports, monkeypatch
+):
+    ctx = _ctx(ports, settings, conn)
+    aid = _pending_approval(ctx, conn)
+    broker = ctx.brokers["paper-main"]
+    balance = broker.get_balance
+
+    def delayed(market):
+        regime.record_failure(conn, market, "합성 오류")
+        return balance(market)
+
+    monkeypatch.setattr(broker, "get_balance", delayed)
+    result = executor.approve(ctx, aid)
+    assert not result["ok"] and result["status"] == "pending" and "국면" in result["error"]
+    assert not broker.orders

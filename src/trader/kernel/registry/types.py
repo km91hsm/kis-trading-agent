@@ -134,6 +134,10 @@ class SessionKind:
     # 진입점이 강제한다(`kernel/session/scope.py`). None 은 제한 없음 — 기능이 선언하는 세션은
     # 반드시 적는다(계약 검사)
     tools: tuple[str, ...] | None = None
+    # 시작 전 확정할 완료 단계들. 기본값은 각 연구의 completed_stage. 재평가 등에서만 재정의한다.
+    output_targets: Callable[..., list[tuple[Path, str]]] | None = None
+    # (실행 폴더, 체크포인트 data) -> 해당 기능의 스키마·대상과 일치하는지 검사한다.
+    validate_output: Callable[[Path, dict], bool] | None = None
 
 
 @dataclass(frozen=True)

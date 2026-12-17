@@ -163,13 +163,16 @@ def insert_fill(
     filled_at: str,
     order_no: str | None,
     commit: bool = True,
+    account_registered_at: str | None = None,
 ) -> int | None:
     """체결 1건 적재. 같은 (주문, 시각, 수량, 가격) 은 무시하고 None (재동기화 멱등).
     `commit=False` 는 호출자가 연 트랜잭션 안에서 쓴다(`insert_order` 와 같다)."""
     cur = conn.execute(
         "INSERT OR IGNORE INTO fills(order_id, account_id, qty, price, filled_at, order_no, "
-        "ticker, side, market) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (order_id, account_id, qty, str(price), filled_at, order_no, ticker, side, market),
+        "ticker, side, market, observed_at, account_registered_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (order_id, account_id, qty, str(price), filled_at, order_no, ticker, side, market,
+         now_iso(microseconds=True), account_registered_at),
     )
     if commit:
         conn.commit()
@@ -556,12 +559,13 @@ def snapshot_positions(
     market: str,
     asset: str = "stock",
     cash_available: Decimal | None = None,
+    account_registered_at: str | None = None,
 ) -> None:
     """계좌·날짜·시장·종목 단위 upsert(positions_snapshot) + 계좌 NAV upsert(account_nav).
 
     같은 날 앞선 스냅샷에 있던 종목이 이번에 없으면(전량 매도) 그 행을 지운다 — 웹·트레이더 입력이
     유령 보유를 보지 않도록. 같은 시장·자산의 행만 지운다. 포지션이 없어도 NAV 는 남긴다."""
-    created = now_iso()
+    created = now_iso(microseconds=True)
     day = d.isoformat()
     keep: list[str] = []
     for p in positions:
@@ -588,11 +592,13 @@ def snapshot_positions(
         (account_id, day, market, asset, *keep),
     )
     conn.execute(
-        "INSERT INTO account_nav(account_id, date, market, nav, cash, cash_available, created_at) "
-        "VALUES (?,?,?,?,?,?,?) ON CONFLICT(account_id, date, market) DO UPDATE SET "
+        "INSERT INTO account_nav(account_id,date,market,nav,cash,cash_available,created_at, "
+        "account_registered_at) VALUES (?,?,?,?,?,?,?,?) "
+        "ON CONFLICT(account_id, date, market) DO UPDATE SET "
         "nav=excluded.nav, cash=excluded.cash, cash_available=excluded.cash_available, "
-        "created_at=excluded.created_at",
-        (account_id, day, market, str(nav), str(cash), _s(cash_available), created),
+        "created_at=excluded.created_at, account_registered_at=excluded.account_registered_at",
+        (account_id, day, market, str(nav), str(cash), _s(cash_available), created,
+         account_registered_at),
     )
     conn.commit()
 
@@ -786,7 +792,13 @@ def latest_positions(
     ).fetchone()
     if row is None or row["date"] is None:
         return None
-    d = row["date"]
+    return positions_on(conn, account_id, market, row["date"], asset=asset)
+
+
+def positions_on(
+    conn: sqlite3.Connection, account_id: str, market: str, d: str, *, asset: str
+) -> dict:
+    """지정 날짜의 NAV와 같은 트랜잭션으로 교체된 포지션."""
     nav = conn.execute(
         "SELECT nav, cash, cash_available FROM account_nav "
         "WHERE account_id=? AND market=? AND date=?",

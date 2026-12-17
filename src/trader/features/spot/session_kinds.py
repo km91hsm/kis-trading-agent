@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from trader.features.spot import tools
 from trader.features.spot.fake import run_fake_analyze, run_fake_resume
 from trader.features.spot.research import RESEARCH
 from trader.features.spot.schemas import AnalystReport, DebateTurn, Decision
@@ -39,17 +40,31 @@ AGENTS = (
 # 이 기능의 세션이 부를 수 있는 `trader tool` 명령(도구 진입점이 강제한다)
 TOOLS = ("status", "collect", "checkpoint", "submit-decision")
 
+
+def _valid_decision(directory: Path, data: dict) -> bool:
+    return Decision.model_validate(data).ticker == directory.name
+
+
+def _resume_outputs(ctx, spec) -> list[tuple[Path, str]]:
+    outputs = []
+    for target in spec.tickers:
+        d = run_dir(spec.date, spec.market, target["ticker"], ctx.state)
+        outputs.append((d, tools.next_resume_stage(d)))
+    return outputs
+
+
 ANALYZE = SessionKind(
     tools=TOOLS,
     kind="analyze",
     agents=AGENT_NAMES,
-    prompt_section="",
+    prompt_section="analyze",
     schemas=(AnalystReport, DebateTurn, Decision),
     timeout_key="analyze",
     runs_kind="analyze",
     extra_cap_key=None,
     throttle="hard",
     fake=run_fake_analyze,
+    validate_output=_valid_decision,
     stdin_extra=None,
     research_targets=lambda ctx, spec: [
         (run_dir(spec.date, spec.market, t["ticker"], ctx.state), RESEARCH) for t in spec.tickers
@@ -68,6 +83,8 @@ RESUME = SessionKind(
     extra_cap_key=None,
     throttle="soft",  # 보유 재평가는 soft 감속에서도 허용(kernel.session.usage.RESUME_KINDS)
     fake=run_fake_resume,
+    output_targets=_resume_outputs,
+    validate_output=_valid_decision,
     stdin_extra=lambda spec: {"trigger": spec.extra["trigger"]},
     retry_guard=False,
 )

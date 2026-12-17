@@ -237,3 +237,42 @@ def test_install_error_messages_cover_only_codes_install_can_raise():
     }
     assert set(INSTALL_ERRORS) <= raised
     assert set(INSTALL_ERRORS) == raised  # 실제로 던지는 코드는 모두 한국어 문구가 있다
+
+
+def test_pdf_reports_empty_library_and_local_original(client):
+    library = _local(client).get("/api/system/saveticker/reports")
+    assert library.status_code == 200
+    assert library.json()["counts"]["total"] == 0
+    assert library.json()["selected"] is None
+    digest = "a" * 64
+    url = f"/api/system/saveticker/reports/{digest}/pdf"
+    assert client.get(url).status_code == 403
+    assert _local(client).get(url).status_code == 404
+
+
+def test_pdf_library_selects_dated_document_and_serves_local_original(client, monkeypatch):
+    import hashlib
+
+    from trader.features.saveticker import report_store
+
+    root = home()
+    content = b"%PDF-1.7 synthetic test document"
+    sha = hashlib.sha256(content).hexdigest()
+    attachments = root / "data" / "attachments"
+    attachments.mkdir(parents=True)
+    (attachments / f"{sha}.pdf").write_bytes(content)
+    docs = [
+        {"sha256": key, "report_date": day, "page_count": 7, "findings": []}
+        for key, day in (("b" * 64, "2026-11-12"), (sha, "2026-11-11"))
+    ]
+    monkeypatch.setattr(report_store, "research_reports", lambda root, *, asof: docs)
+    local = _local(client)
+    library = local.get("/api/system/saveticker/reports", params={"sha256": sha}).json()
+    assert library["original_available"] is True
+    assert library["local_pdf"] and library["selected"]["report_date"] == "2026-11-11"
+    assert [doc["sha256"] for doc in library["documents"]] == ["b" * 64, sha]
+    response = local.get(f"/api/system/saveticker/reports/{sha}/pdf")
+    assert response.content == content and response.headers["content-type"] == "application/pdf"
+    (attachments / f"{sha}.pdf").unlink()
+    library = local.get("/api/system/saveticker/reports", params={"sha256": sha}).json()
+    assert library["selected"]["sha256"] == sha and library["original_available"] is False

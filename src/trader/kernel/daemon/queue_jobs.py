@@ -16,7 +16,7 @@ import logging
 import threading
 import time
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -216,7 +216,8 @@ def queued_job_body(deps: Any, req: dict, progress: Callable[[str], None]) -> di
         except Exception:  # noqa: BLE001 - 정리·알림 실패가 이 요청의 skipped 기록을 막지 않는다
             logger.exception("게이트로 건너뛴 요청 정리 실패")
         return {"skipped": why}
-    raw = spec.body(deps, req["params"], progress)
+    request_deps = replace(deps, automatic=is_auto_source(req.get("source")))
+    raw = spec.body(request_deps, req["params"], progress)
     return raw if isinstance(raw, dict) else {"result": raw}
 
 

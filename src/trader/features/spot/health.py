@@ -12,8 +12,8 @@ from typing import Any
 from apscheduler.triggers.cron import CronTrigger
 
 from trader.features.spot.monitor import BLIND_FLAG, BLIND_TICKS
-from trader.kernel.config.market_hours import is_us_holiday
-from trader.kernel.config.time import MARKET_TZ
+from trader.kernel.config.market_hours import is_open, is_us_holiday
+from trader.kernel.config.time import KST, MARKET_TZ
 from trader.kernel.daemon.heartbeat import read_status
 from trader.kernel.ledger.control import get_flag
 from trader.kernel.ops.types import Item, OpsContext
@@ -94,12 +94,21 @@ def check(ctx: OpsContext) -> list[Item]:
         blind = get_flag(ctx.conn, BLIND_FLAG + m)
         if isinstance(blind, dict) and int(blind.get("count") or 0) >= BLIND_TICKS:
             what = [str(w) for w in blind.get("what") or []]
+            last_at = blind.get("last_at")
+            if not last_at:  # 이전 설치판은 마지막 실패 시각을 control.updated_at에 남겼다.
+                last_at = ctx.conn.execute(
+                    "SELECT updated_at FROM control WHERE key=?", (BLIND_FLAG + m,)
+                ).fetchone()[0]
+            stamp = datetime.fromisoformat(last_at).astimezone(KST).strftime("%m-%d %H:%M KST")
+            next_check = (
+                "다음 장중 점검에서 재확인" if is_open(m, ctx.now) else "다음 정규장에 재확인"
+            )
             out.append(
                 Item(
                     f"spot.monitor_blind.{m}",
                     "warning",
                     f"{m} 손절 감시 공백 — {', '.join(what[:3])} 점검 실패가 "
-                    f"{blind['count']}회 연속",
+                    f"{blind['count']}회 연속 (마지막 {stamp}, {next_check})",
                     link="/system",
                     count=len(what),
                     extra=blind,
@@ -107,6 +116,23 @@ def check(ctx: OpsContext) -> list[Item]:
             )
     for a in accounts:
         for m in a.markets:
+            if m == "US" and a.env == "paper":
+                pending = ctx.conn.execute(
+                    "SELECT COUNT(*), MIN(day) FROM spot_fill_retries WHERE account_id=? "
+                    "AND market=? AND last_attempt_at >= ?",
+                    (a.id, m, getattr(a, "registered_at", None) or ""),
+                ).fetchone()
+                if pending[0]:
+                    out.append(
+                        Item(
+                            f"spot.fill_retry.{a.id}.{m}",
+                            "warning",
+                            f"{a.id} {m} 체결 재조회 대기 {pending[0]}일 "
+                            f"(가장 이른 현지 날짜 {pending[1]})",
+                            link="/system#daemon",
+                            count=pending[0],
+                        )
+                    )
             d = run_date_for(m, ctx.now)
             flag = get_flag(ctx.conn, f"reconcile:{a.id}:{m}:{d.isoformat()}")
             local = ctx.now.astimezone(MARKET_TZ[m])

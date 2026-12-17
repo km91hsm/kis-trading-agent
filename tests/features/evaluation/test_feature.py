@@ -15,7 +15,7 @@ from trader.kernel.registry import discover
 
 def test_registered_and_template_parity():
     assert FEATURE.id == "evaluation" and FEATURE.tier == "service"
-    assert [m.version for m in FEATURE.migrations] == [13]
+    assert [m.version for m in FEATURE.migrations] == [13, 24]
     reg = build_registry(discover())
     st = load("settings", reg, path=templates_dir() / "config" / "settings.yaml")
     assert isinstance(st.memory, MemorySettings) and st.memory.warmup == 50

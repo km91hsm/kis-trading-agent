@@ -13,6 +13,7 @@ from tests.features.spot.approval_helpers import (
     make_port,
 )
 from trader.features.accounts import modes
+from trader.features.regime.ports import RegimePortImpl
 from trader.features.spot.feature import FEATURE
 from trader.features.spot.telegram import TELEGRAM_COMMANDS, handle_approve, handle_reject
 from trader.kernel.execution import ledger as xledger
@@ -41,7 +42,10 @@ def _cctx(conn, settings, accounts, brokers, *, ports=True):
         now=lambda: datetime.now(UTC),
         notifier=Sent(),
         features=[FEATURE],
-        ports={"accounts": make_port(accounts, brokers)} if ports else {},
+        ports=(
+            {"accounts": make_port(accounts, brokers), "regime": RegimePortImpl(settings)}
+            if ports else {}
+        ),
     )
 
 

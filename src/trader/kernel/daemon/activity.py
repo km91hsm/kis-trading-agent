@@ -4,8 +4,13 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections import Counter
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
-from typing import Literal
+from typing import Literal, TypedDict
+
+from trader.kernel.daemon.catalog import with_kernel
+from trader.kernel.registry.types import Feature
 
 Source = Literal["runs", "job_requests"]
 _STOP_MESSAGES = (
@@ -73,11 +78,29 @@ def _outcome(row: dict, source: Source) -> str | None:
     )
 
 
+def _valid_retry(failed: dict | None, retry: dict) -> bool:
+    if (
+        failed is None
+        or retry["id"] <= failed["id"]
+        or retry["kind"] != failed["kind"]
+        or not failed["market"]
+        or retry["market"] != failed["market"]
+    ):
+        return False
+    end = _time(failed.get("finished_at"))
+    start = _time(retry.get("started_at"))
+    finish = _time(retry.get("finished_at"))
+    # 원장은 초 단위다. 명시된 재시도에서는 두 실행이 맞닿는 같은 초도 가능하다.
+    return end is not None and start is not None and finish is not None and end <= start <= finish
+
+
 def annotate(conn: sqlite3.Connection, rows: list[dict], *, source: Source) -> list[dict]:
     """표시 대상 밖의 후속 성공도 조회한다. 원시 status/error와 전달받은 행은 보존한다."""
     failed = [r for r in rows if _outcome(r, source) == "failed"]
     bounds = [t for r in failed if (t := _time(r.get("finished_at"))) is not None]
     successes: dict[tuple[str, str], list[dict]] = {}
+    failed_runs = {r["id"]: r for r in failed} if source == "runs" else {}
+    retries: dict[int, dict] = {}
     if bounds:
         # source는 외부 입력이 아니라 이 모듈이 정한 테이블 이름이다.
         if source not in {"runs", "job_requests"}:
@@ -86,11 +109,19 @@ def annotate(conn: sqlite3.Connection, rows: list[dict], *, source: Source) -> l
         candidates = conn.execute(
             f"SELECT * FROM {source} WHERE status='ok' "
             f"AND kind IN ({','.join('?' for _ in kinds)}) "
-            "AND julianday(started_at) > julianday(?)",
+            "AND julianday(started_at) >= julianday(?)",
             [*kinds, min(bounds).isoformat()],
         )
         for candidate in candidates:
             success = dict(candidate)
+            if source == "runs":
+                data = _object(success["result_json"]) or {}
+                success["result_json"] = data
+                if "retry_of_run_id" in data:
+                    parent = data["retry_of_run_id"]
+                    if type(parent) is int and _valid_retry(failed_runs.get(parent), success):
+                        retries[parent] = success
+                    continue
             scope = _scope(success, source)
             if scope is not None:
                 successes.setdefault((success["kind"], scope), []).append(success)
@@ -99,7 +130,16 @@ def annotate(conn: sqlite3.Connection, rows: list[dict], *, source: Source) -> l
         scope = _scope(row, source)
         outcome = _outcome(row, source)
         followup_at = None
-        if outcome == "failed":
+        retry = retries.get(row["id"])
+        retry_fields = {}
+        if retry is not None:
+            outcome, followup_at = "followed_by_success", retry["finished_at"]
+            mode = retry["result_json"].get("retry_mode")
+            retry_fields = {
+                "followup_run_id": retry["id"],
+                "retry_mode": mode if mode in ("claude_only", "with_codex") else None,
+            }
+        elif outcome == "failed":
             end = _time(row.get("finished_at"))
             matched = []
             if scope is not None and end is not None:
@@ -111,11 +151,29 @@ def annotate(conn: sqlite3.Connection, rows: list[dict], *, source: Source) -> l
             if matched:
                 outcome, followup_at = "followed_by_success", min(matched)[1]
         out.append({**row, "outcome": outcome, "followup_at": followup_at,
-                    "scope_confirmed": scope is not None})
+                    "scope_confirmed": scope is not None or retry is not None, **retry_fields})
     return out
 
 
-def recent_errors(conn: sqlite3.Connection, now: datetime) -> dict[str, int]:
+class ErrorCounts(TypedDict):
+    total: int
+    failed: int
+    interrupted: int
+    followed_by_success: int
+    interval_failures: dict[str, int]
+
+
+def interval_kinds(features: Sequence[Feature]) -> set[str]:
+    """정상 실행을 하트비트에만 남기는 주기 작업의 종류. 다른 실행과 이름이 겹치면 제외한다."""
+    catalog = with_kernel(features)
+    specs = [spec for feature in catalog for spec in feature.jobs]
+    other = {s.kind for s in specs if s.trigger != "interval"}
+    other.update(s.runs_kind for f in catalog for s in f.session_kinds)
+    other.update(q.kind for f in catalog for q in f.queue_kinds)
+    return {s.kind for s in specs if s.trigger == "interval"} - other
+
+
+def recent_errors(conn: sqlite3.Connection, now: datetime, interval: set[str]) -> ErrorCounts:
     """최근 24시간에 시작한 error 행 내역. 중단도 이력 건수에 남긴다."""
     since = (now - timedelta(hours=24)).isoformat()
     rows = [dict(r) for r in conn.execute(
@@ -123,13 +181,19 @@ def recent_errors(conn: sqlite3.Connection, now: datetime) -> dict[str, int]:
         "AND julianday(started_at) >= julianday(?) AND julianday(started_at) <= julianday(?)",
         (since, now.isoformat()),
     )]
-    counts = {"total": len(rows), "failed": 0, "interrupted": 0, "followed_by_success": 0}
+    counts: Counter[str] = Counter()
+    by_interval: Counter[str] = Counter()
     for row in annotate(conn, rows, source="runs"):
         counts[row["outcome"]] += 1
-    return counts
+        if row["outcome"] == "failed" and row["kind"] in interval:
+            by_interval[row["kind"]] += 1
+    return ErrorCounts(
+        total=len(rows), failed=counts["failed"], interrupted=counts["interrupted"],
+        followed_by_success=counts["followed_by_success"], interval_failures=dict(by_interval),
+    )
 
 
-def snapshot(conn: sqlite3.Connection, now: datetime) -> dict:
+def snapshot(conn: sqlite3.Connection, now: datetime, features: Sequence[Feature]) -> dict:
     """실행 단계와 요청은 중첩될 수 있으므로 개수를 합치지 않는다."""
     running = [dict(r) for r in conn.execute(
         "SELECT * FROM runs WHERE status='running' ORDER BY started_at, id"
@@ -144,5 +208,5 @@ def snapshot(conn: sqlite3.Connection, now: datetime) -> dict:
         "running_runs": annotate(conn, running, source="runs"),
         "queued_requests": counts.get("queued", 0),
         "running_requests": counts.get("running", 0),
-        "recent_errors": recent_errors(conn, now),
+        "recent_errors": recent_errors(conn, now, interval_kinds(features)),
     }

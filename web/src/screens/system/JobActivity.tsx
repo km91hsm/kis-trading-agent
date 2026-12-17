@@ -6,6 +6,24 @@ import { body } from "../performance/ResourceView";
 import { kindLabel, type ActivityResp, type JobsResp } from "./system";
 import "./JobQueue.css";
 
+function ErrorHistory({ counts, labels, compact }: {
+  counts: ActivityResp["recent_errors"]; labels: Map<string, string>; compact: boolean;
+}) {
+  const intervals = Object.entries(counts.interval_failures ?? {}).sort((a, b) => b[1] - a[1]);
+  const periodic = intervals.reduce((sum, [, n]) => sum + n, 0);
+  return <>
+    <p className="job-activity-history">
+      최근 24시간 오류 이력 {counts.total}회 · {counts.interval_failures
+        ? `주기 작업 ${periodic}회 · 그 외 후속 성공 미확인 ${counts.failed - periodic}회`
+        : `후속 성공 미확인 ${counts.failed}회`} · 후속 성공 확인 {counts.followed_by_success}회 · 종료 요청 중단 {counts.interrupted}회
+    </p>
+    {intervals.length > 0 && <p className="data-muted">
+      주기 작업별 오류 횟수 · {intervals.map(([kind, n]) => `${kindLabel(kind, labels)} ${n}회`).join(" · ")}
+    </p>}
+    {!compact && <p className="data-muted">같은 대상을 여러 번 시도하면 매번 집계합니다. 주기 작업의 최근 실행 상태는 데몬에서 확인할 수 있습니다. 후속 성공은 같은 대상의 성공 기록을 찾은 횟수입니다.</p>}
+  </>;
+}
+
 export function JobActivity({ compact = false }: { compact?: boolean }) {
   const activity = useResource<ActivityResp>("/jobs/activity", undefined, ["jobs", "runs", "daemon"]);
   const jobs = useResource<JobsResp>("/jobs", undefined, ["jobs"]);
@@ -30,10 +48,7 @@ export function JobActivity({ compact = false }: { compact?: boolean }) {
               ))}
             </ul>
           ) : null}
-          <p className="job-activity-history">
-            최근 24시간 오류 이력 {data.recent_errors.total}건 · 확인 필요 {data.recent_errors.failed}건 · 후속 정상 {data.recent_errors.followed_by_success}건 · 종료 요청 중단 {data.recent_errors.interrupted}건
-          </p>
-          {!compact ? <p className="data-muted">오류 이력은 현재 장애 건수와 다릅니다. 같은 대상 범위의 후속 정상 실행도 원인 해결을 보장하지 않습니다. 대상 범위 미확인 이력은 확인 필요로 남깁니다.</p> : null}
+          <ErrorHistory counts={data.recent_errors} labels={labels} compact={compact} />
           <small className="data-muted">{fmtWhen(data.checked_at)} 조회 · 실행 단계는 원장 기록 기준입니다. 실제 진행 여부는 데몬·하트비트와 함께 확인하세요.</small>
         </>
       ))}

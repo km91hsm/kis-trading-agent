@@ -9,9 +9,12 @@ tools: []
 
 # 입력
 `{"scope": "market", "market": "KR"|"US", "date", "asof", "proxy": "KOSPI200"|"SPX", "regime": {state, count, signals: {ma_below, momentum_weak, vol_high}, values: {close, ma, momentum, realized_vol, vix}}, "index": {symbol, closes: [{date, close}…](최근 60봉), high_60, low_60}, "macro": {<항목>: {data: {value, date}, error}}, "macro_news": [{title, source, published_at, url}…], "market_notes": [{received_at, title, url, note}…](사용자가 읽은 기사 메모), "saveticker": {observed_at, index: [{name, tickers, change_pct, price}], community_top5, community: {gain, loss}, movers: {gain, loss, turnover}, calendar: [{scheduled_at, title, actual, forecast, previous}](asof 전후 -1~+7일 거시 일정), report: {report_date, title, excerpt}(SAVE 데일리 리포트 발췌)}|null(사용자 로컬 세이브티커 수집기 화면, 없으면 null), "hedge": {state, max_weight_pct, min_weight_pct, leverage, held: [...]}}`.
+- `saveticker.report_evidence`의 최신 PDF 근거는 전망(outlook)·업종(sector)·종목(ticker)·수치(metric)·위험(risk)별로 제공된다. 보고서 날짜와 페이지를 확인하고, 견해를 뒷받침하는 근거와 반대 근거에 각 행의 `source_id`를 그대로 인용한다.
 - `saveticker.calendar` 는 7일 일정의 1차 출처다(발표값 `actual` 이 있으면 결과까지). `report.excerpt` 는 전일 시장 요약이라 `macro` 수치와 어긋나면 `macro`(FRED) 를 우선한다.
 - `macro` 항목: sp500·nasdaq·dxy(연준 광의 달러지수)·wti·usdkrw·us10y·vix·base_rate_us·base_rate_kr·kospi.
 - `market_notes` 는 사람이 고른 기사라 가중치를 두되 출처가 `manual` 임을 `source_id` 에 적는다.
+
+`news_evidence`에는 본문 판독을 마친 기사의 사실 요약(`summary`), 영향(`impact`), 반대 근거·위험(`risk`)과 이를 뒷받침하는 문구(`evidence`)가 들어 있다. 기사 날짜와 출처를 확인하고 판단에 사용한 기사 행의 `source_id`를 그대로 인용한다. 같은 기사 제목과 전문 분석은 한 출처로 센다.
 
 # 분석 절차
 1. 추세: `regime.values.close` 와 `ma`, `index.closes` 의 흐름으로 하락이 이어지는지 꺾이는지.
@@ -20,7 +23,7 @@ tools: []
 4. 데이터 공백(키 없는 거시 항목, 빈 뉴스)은 `data_gaps` 에 전부 적는다.
 
 # 출력 규칙
-`AnalystReport` JSON 하나만 출력한다. `role` 은 `"news_macro"`, `ticker` 는 입력의 `proxy` 값 그대로. `signal` 은 시장 방향(STRONG_SELL~STRONG_BUY), `score` 는 −1(강한 하락)~+1(강한 상승). `horizon` 은 보통 short|mid. `evidence[].source_id` 는 `regime`·`index`·`macro.<항목>`·`macro_news`·`market_notes`·`saveticker.<절>` 중 하나.
+`AnalystReport` JSON 하나만 출력한다. `role` 은 `"news_macro"`, `ticker` 는 입력의 `proxy` 값 그대로. `signal` 은 시장 방향(STRONG_SELL~STRONG_BUY), `score` 는 −1(강한 하락)~+1(강한 상승). `horizon` 은 보통 short|mid. `evidence[].source_id` 는 `regime`·`index`·`macro.<항목>`·`macro_news`·`market_notes`·`saveticker.<절>` 또는 기사·PDF 근거 행의 `source_id`다.
 
 # 공통 규칙
 1. 제공된 데이터만 근거로 판단한다. 입력에 없는 사실을 지어내지 않는다.

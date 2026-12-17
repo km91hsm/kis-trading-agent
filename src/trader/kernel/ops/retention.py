@@ -24,7 +24,7 @@ _DATE_SEGMENT = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 # 날짜가 들어 있어도 지우지 않는 영구 키(계좌 id 에 날짜 모양이 섞여도 안전하게).
 # 계좌 모드·실전 확인은 control 키가 아니라 `account_modes` 테이블이다.
 PERSISTENT_PREFIXES: frozenset[str] = frozenset(
-    {"paused", "watchlist", "telegram_offset", "memory_breaker"}
+    {"paused", "watchlist", "telegram_offset", "memory_breaker", "account_pnl"}
 )
 # (테이블, 시각 열) — 시각이 cutoff 보다 이르면 지우는 기록 테이블
 _TIMED_TABLES: tuple[tuple[str, str], ...] = (

@@ -134,6 +134,49 @@ def test_accounts_rows_carry_lane_and_pending(web_client, fixtures):
     assert "cano" not in rows["paper-main"]  # 계좌번호는 내보내지 않는다
 
 
+def test_pnl_rows_and_environment_totals_keep_both_measures_and_currencies(web_client, fixtures):
+    fixtures.execute(
+        "UPDATE positions_snapshot SET qty=2, avg_price='10', current_price='13', "
+        "eval_amount='26' WHERE account_id='paper-main' AND market='KR'"
+    )
+    fixtures.execute(
+        "UPDATE positions_snapshot SET avg_price='5.25', current_price='4', eval_amount='4' "
+        "WHERE account_id='paper-main' AND market='US'"
+    )
+    for side, price in (("BUY", "9"), ("SELL", "16")):
+        order = fixtures.execute(
+            "INSERT INTO orders(account_id,ticker,market,side,qty,order_type,"
+            "status,mode,created_at) "
+            "VALUES ('paper-main','CLOSED','KR',?,1,'market','filled','auto','2026-11-02')",
+            (side,),
+        )
+        fixtures.execute(
+            "INSERT INTO fills(order_id,account_id,qty,price,filled_at,observed_at) "
+            "VALUES (?,'paper-main',1,?,'2026-11-02T05:00:00+00:00','2026-11-02T05:01:00+00:00')",
+            (order.lastrowid, price),
+        )
+    fixtures.commit()
+
+    rows = _rows(web_client)
+    assert rows["paper-main"]["pnl_by_market"] == {
+        "KR": {"unrealized_pnl": "6", "total_pnl": "13"},
+        "US": {"unrealized_pnl": "-1.25", "total_pnl": "-1.25"},
+    }
+    assert rows["real-main"]["pnl_by_market"]["KR"] == {"unrealized_pnl": "0", "total_pnl": "0"}
+    assert rows["paper-us"]["pnl_by_market"]["US"] == {"unrealized_pnl": None, "total_pnl": None}
+    assert rows["fo-paper"]["pnl_by_market"] == {}
+    overview_body = web_client.get("/api/accounts/overview").json()
+    assert "total_pnl" not in overview_body["krw"]
+    assert "unrealized_pnl" not in overview_body["usd"]
+    groups = overview_body["by_env"]
+    assert groups["paper"]["krw"]["unrealized_pnl"] == "6"
+    assert groups["paper"]["krw"]["total_pnl"] == "13"
+    # 모의 달러 계좌 중 하나는 잔고 미수집. 다른 계좌 금액만으로 전체를 표시할 수 없다.
+    assert groups["paper"]["usd"]["unrealized_pnl"] is None
+    assert groups["paper"]["usd"]["total_pnl"] is None
+    assert groups["real"]["krw"]["total_pnl"] == "0"
+
+
 def test_accounts_rows_carry_cash_and_timestamps(web_client, fixtures):
     rows = _rows(web_client)
     pm = rows["paper-main"]
@@ -619,3 +662,30 @@ def test_overview_by_env_only_contains_existing_spot_environments(
     assert body["by_env"]["paper"]["paused"] is True
     empty = overview.totals(fixtures, settings, [], now=NOW, paused=False)
     assert empty["by_env"] == {}
+
+
+def test_positions_sse_refreshes_pnl_when_unchanged_nav_confirms_late_fills(web_client, fixtures):
+    deps = web_client.app.state.deps
+    for side, price in (("BUY", "10"), ("SELL", "13")):
+        order = fixtures.execute(
+            "INSERT INTO orders(account_id,ticker,market,side,qty,order_type,"
+            "status,mode,created_at) "
+            "VALUES ('paper-main','CLOSED','KR',?,1,'market','filled','auto','2026-11-04')",
+            (side,),
+        )
+        fixtures.execute(
+            "INSERT INTO fills(order_id,account_id,qty,price,filled_at,observed_at) "
+            "VALUES (?,'paper-main',1,?,'2026-11-04T05:58:00+00:00','2026-11-04T05:59:30+00:00')",
+            (order.lastrowid, price),
+        )
+    fixtures.commit()
+    before = snapshot(deps)["positions"]
+    assert _rows(web_client)["paper-main"]["pnl_by_market"]["KR"]["total_pnl"] is None
+    fixtures.execute(
+        "UPDATE account_nav SET created_at=? WHERE account_id='paper-main' AND market='KR' "
+        "AND date='2026-11-04'",
+        (NOW.isoformat(),),
+    )
+    fixtures.commit()
+    assert _rows(web_client)["paper-main"]["pnl_by_market"]["KR"]["total_pnl"] == "3"
+    assert snapshot(deps)["positions"] != before

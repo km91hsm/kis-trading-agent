@@ -6,7 +6,7 @@ from datetime import UTC, date, datetime
 from decimal import Decimal
 from types import SimpleNamespace
 
-from tests.features.spot.conftest import make_account
+from tests.features.spot.conftest import make_account, seed_regime
 from tests.features.spot.helpers import ok_decision
 from trader.features.accounts.ports import AccountsPortImpl
 from trader.features.accounts.settings import to_broker_account
@@ -65,7 +65,8 @@ def _brokers(accounts):
 def _ctx(conn, settings, *, paper_mode="auto"):
     accounts = _accounts(paper_mode)
     return executor.exec_ctx_from(
-        settings, conn, _Port(accounts, _brokers(accounts)), Notes(), lambda: T0, None
+        settings, conn, _Port(accounts, _brokers(accounts)), Notes(), lambda: T0, None,
+        ports={"regime": seed_regime(conn, settings, T0)},
     )
 
 

@@ -22,6 +22,7 @@ test("후속 정상 시각과 범위 미확인을 원문 오류와 함께 표시
     "GET /api/runs": [
       { ...base, id: 1, outcome: "followed_by_success", followup_at: "2026-11-05T12:00:00+09:00", scope_confirmed: true },
       { ...base, id: 2, outcome: "failed", followup_at: null, scope_confirmed: false },
+      { ...base, id: 4, outcome: "followed_by_success", followup_run_id: 5, retry_mode: "claude_only", followup_at: "2026-11-05T12:00:00+09:00", scope_confirmed: true },
       { ...base, id: 3, outcome: "interrupted", error: "세션 중단 (종료 요청)", followup_at: null, scope_confirmed: false },
     ],
   });
@@ -33,7 +34,9 @@ test("후속 정상 시각과 범위 미확인을 원문 오류와 함께 표시
   expect(rows[0].textContent).toContain("브로커 오류");
   expect(rows[1].textContent).toContain("확인 필요");
   expect(rows[1].textContent).toContain("대상 범위 미확인");
-  expect(rows[2].textContent).toContain("중단");
-  expect(rows[2].textContent).toContain("세션 중단 (종료 요청)");
+  expect(rows[2].textContent).toContain("Claude 재시도 #5 성공");
+  expect(rows[2].textContent).toContain("Codex 상태는 별도 확인");
+  expect(rows[3].textContent).toContain("중단");
+  expect(rows[3].textContent).toContain("세션 중단 (종료 요청)");
   expect(container.textContent).toContain("원인 해결을 보장하지 않습니다");
 });

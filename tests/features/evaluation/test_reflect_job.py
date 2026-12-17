@@ -211,7 +211,7 @@ def test_reflect_catch_up_enqueues_queue_kind(project, settings):
     assert qj.misfire_grace_for(REFLECT_JOB) == 21600
     schedule = load("schedule", build_registry(discover()), path=project / "config" / "x.yaml")
     ctx = SimpleNamespace(gates={"market": lambda job: None})
-    job = {j.id: j for j in build([FEATURE], schedule=schedule, settings=None,
+    job = {j.id: j for j in build([FEATURE], schedule=schedule, settings=settings,
                                   markets=["KR", "US"], ctx=ctx)}["reflect"]  # fmt: skip
     assert job.cron["day_of_week"] == "mon-fri" and job.cron["hour"] == 16
     out = qj.on_cron_missed(deps, job, notify=False)

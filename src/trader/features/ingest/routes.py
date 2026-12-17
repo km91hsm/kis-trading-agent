@@ -17,12 +17,18 @@ from datetime import UTC, timedelta
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from trader.features.ingest import macro_view, manual_inputs, news_store
 from trader.features.saveticker.api import news_revision, read_group_headlines
 from trader.kernel.registry.types import SseKey
-from trader.kernel.web.auth import require_same_origin, require_token
+from trader.kernel.web.auth import (
+    is_direct_local,
+    require_direct_local,
+    require_same_origin,
+    require_token,
+)
 
 router = APIRouter(prefix="/news", tags=["news"])
 macro_router = APIRouter(prefix="/macro", tags=["macro"])
@@ -68,6 +74,43 @@ def list_news(
         if item["id"] in headlines:
             item["title"] = headlines[item["id"]]
     return {"market": m, "hours": hours, "total": total, "asof": now.isoformat(), "items": items}
+
+
+@router.get("/fulltext")
+def fulltext_library(request: Request, market: str = "KR", ticker: str | None = None) -> dict:
+    """전체 출처의 본문 확보 현황과 선택 시장·종목의 판독 근거를 조회한다."""
+    from trader.features.ingest.fulltext import analysis_root
+    from trader.features.ingest.news_analysis_store import analyzed_news, news_analysis_status
+    from trader.features.ingest.settings import load_sources
+
+    m = _market(market)
+    since = load_sources().news.fulltext_from
+    if since is None:
+        return {"since": None, "counts": None, "items": []}
+    root = analysis_root()
+    return {
+        "since": since.isoformat(),
+        "local_body": is_direct_local(request),
+        "counts": news_analysis_status(root, since=since),
+        "items": analyzed_news(root, since=since, market=m, ticker=ticker,
+                               asof=request.app.state.deps.now(), limit=30),
+    }
+
+
+@router.get("/fulltext/{sha256}/body", dependencies=[Depends(require_direct_local)])
+def fulltext_body(request: Request, sha256: str) -> PlainTextResponse:
+    """이 PC에서 분석 당시 읽은 기사 본문을 텍스트로 연다."""
+    from trader.features.ingest.fulltext import analysis_root
+    from trader.features.ingest.news_analysis_store import analyzed_body
+    from trader.features.ingest.settings import load_sources
+
+    since = load_sources().news.fulltext_from
+    text = analyzed_body(analysis_root(), since=since, asof=request.app.state.deps.now(),
+                         sha256=sha256) if since else None
+    if text is None:
+        raise HTTPException(404, "분석한 기사 본문을 찾을 수 없습니다")
+    return PlainTextResponse(text, headers={"Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff", "Cross-Origin-Resource-Policy": "same-origin"})
 
 
 @router.get("/events")

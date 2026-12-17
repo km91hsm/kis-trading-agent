@@ -83,6 +83,14 @@ def _read_codex_limits(settings, now: datetime) -> dict:
     return codex_usage.read_limits(_cfg(settings).bin, now=now)
 
 
+def observe_codex_limits(settings, now: datetime) -> dict:
+    """Codex 사용률을 조회한다. 관측할 수 없으면 기존 정책대로 상한만 적용한다."""
+    try:
+        return _read_codex_limits(settings, now) or {}
+    except Exception:
+        return {}
+
+
 def codex_allowance(
     conn, settings, *, now: datetime, need: int = 1, limits: dict | None = None, probe: bool = True
 ) -> tuple[bool, str | None]:
@@ -94,15 +102,17 @@ def codex_allowance(
     used = calls_today(conn, now)
     if used + need > cap:
         return False, f"Codex 오늘 호출 상한({cap}) — 사용 {used}회, 이번 분석에 {need}회 필요"
+    return usage_allowance(conn, settings, now=now, limits=limits, probe=probe)
+
+
+def usage_allowance(conn, settings, *, now, limits=None, probe=True) -> tuple[bool, str | None]:
+    """5시간·7일 사용률 설정으로 호출 가능 여부와 사유를 판정한다."""
     if not throttle_enabled(conn, settings)[0] or os.environ.get("FAKE_CLAUDE") == "1":
         return True, None
     if limits is None:
         if not probe:
             return True, None
-        try:
-            limits = _read_codex_limits(settings, now) or {}
-        except Exception:  # noqa: BLE001 — 읽지 못하면 막지 않는다(Claude 쪽과 같은 원칙)
-            return True, None
+        limits = observe_codex_limits(settings, now)
     if limits.get("status") != "ready":
         return True, None
     hard = float(_cfg(settings).hard_pct)
@@ -703,7 +713,8 @@ def _codex_proven(conn, settings, d, scope, policy, cp, rnd, side) -> bool:
     turn = DebateTurn.model_validate(cp.get("data"))
     call = cp.get("call") or {}
     row = conn.execute(
-        ("SELECT * FROM research_calls WHERE id=? AND provider='codex' AND status='ok'"),
+        "SELECT * FROM research_calls WHERE id=? AND provider='codex' "
+        "AND purpose='debate' AND status='ok'",
         (call.get("call_id"),),
     ).fetchone()
     expected, _ = payload(conn, settings, d, scope, rnd, side=side)
@@ -744,20 +755,38 @@ def status(conn, settings, *, now, limits: dict | None = None):
     except codex_bin.CodexNotFound:
         available = False
     lo, hi = day_bounds(now.astimezone(KST).date(), "KR")
-    row = conn.execute(
-        (
-            "SELECT COALESCE(SUM(counts_toward_cap),0),SUM(status='error'),SUM("
-            "duration_ms),SUM(input_tokens),SUM(outpu"
-            "t_tokens) FROM research_calls WHERE prov"
-            "ider='codex' AND created_at>=? AND creat"
-            "ed_at<?"
-        ),
+    rows = conn.execute(
+        "SELECT purpose, SUM(counts_toward_cap) AS calls, "
+        "SUM(status='error' AND counts_toward_cap=1) AS errors, "
+        "SUM(status='error' AND counts_toward_cap=0) AS blocked, "
+        "SUM(duration_ms) AS duration_ms, SUM(input_tokens) AS input_tokens, "
+        "SUM(output_tokens) AS output_tokens FROM research_calls "
+        "WHERE provider='codex' AND created_at>=? AND created_at<? GROUP BY purpose",
         (lo, hi),
-    ).fetchone()
+    ).fetchall()
+    by_purpose = {
+        purpose: {"calls": 0, "errors": 0, "blocked": 0}
+        for purpose in ("debate", "document", "policy", "unknown")
+    }
+    for row in rows:
+        by_purpose[row["purpose"]] = {key: row[key] for key in ("calls", "errors", "blocked")}
+
+    def token_total(key):
+        values = [row[key] for row in rows if row[key] is not None]
+        return sum(values) if values else None
+
     last = conn.execute(
-        "SELECT error FROM research_calls WHERE p"
-        "rovider='codex' AND status='error' ORDER"
-        " BY id DESC LIMIT 1"
+        "SELECT error FROM research_calls WHERE provider='codex' AND purpose='debate' "
+        "AND status='error' ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    # 실행 전 상한 거절은 오류 이력에만 남긴다. 겹친 호출은 시작 순서와 완료 순서가 다를 수 있다.
+    last_call = conn.execute(
+        "SELECT status, CASE WHEN duration_ms >= 0 THEN "
+        "strftime('%Y-%m-%dT%H:%M:%fZ', created_at, printf('+%.3f seconds', duration_ms/1000.0)) "
+        "END AS finished_at FROM research_calls WHERE provider='codex' "
+        "AND purpose='debate' AND counts_toward_cap=1 AND status IN ('ok','error') "
+        "ORDER BY COALESCE(finished_at, strftime('%Y-%m-%dT%H:%M:%fZ', created_at)) DESC, "
+        "id DESC LIMIT 1"
     ).fetchone()
     return {
         "enabled": enabled,
@@ -771,11 +800,13 @@ def status(conn, settings, *, now, limits: dict | None = None):
         "lanes": _v2_lanes(enabled),  # = lanes(current(...)) — status 는 debate_rounds 없이도 돈다
         "usage": {
             "provider": "codex",
-            "calls": row[0],
-            "errors": row[1] or 0,
-            "duration_ms": row[2] or 0,
-            "input_tokens": row[3],
-            "output_tokens": row[4],
+            "by_purpose": by_purpose,
+            "calls": sum(row["calls"] for row in rows),
+            # 기존 전체 오류 합계에는 실행 전 차단도 포함한다. 용도별 집계는 둘을 나눈다.
+            "errors": sum(row["errors"] + row["blocked"] for row in rows),
+            "duration_ms": sum(row["duration_ms"] or 0 for row in rows),
+            "input_tokens": token_total("input_tokens"),
+            "output_tokens": token_total("output_tokens"),
             "cost_usd": None,
             "subscription_utilization": None,
             "daily_call_cap": cap,
@@ -789,7 +820,8 @@ def status(conn, settings, *, now, limits: dict | None = None):
             "state": "ok" if t_ok else "over",  # over 면 새 분석은 Claude 강세·약세
             "reason": t_reason,
         },
-        "last_error": last[0] if last else None,
+        "last_error": codex.public_error(last[0]) if last else None,
+        "last_call": {"status": last_call[0], "finished_at": last_call[1]} if last_call else None,
     }
 
 

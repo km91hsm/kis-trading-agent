@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 from trader.kernel.cli.boot import build_registry
 from trader.kernel.config.loader import memo_load
@@ -35,6 +35,7 @@ class NewsCfg(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     enabled: bool = True
+    fulltext_from: AwareDatetime | None = None
     google_rss: bool = True
     naver: bool = True
     max_items: int = 20
@@ -113,6 +114,7 @@ class NewsCollectSchedule(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     interval_s: int = Field(default=1800, ge=1)
+    fulltext_interval_s: int = Field(default=60, ge=10)
     saveticker_interval_s: int = Field(default=60, ge=10)
 
 

@@ -35,6 +35,7 @@ type ShadowStat = { n: number; mean_diff: Num; ci_low: Num; ci_high: Num };
 export const SHADOW_KEYS = ["candidates_1n", "quant_topn", "index_hold", "index_trend"] as const;
 export type ShadowKey = (typeof SHADOW_KEYS)[number];
 export type Shadow = {
+  trial?: import("./PolicyTrial").Trial;
   market: string;
   min_pairs: number;
   pairs: Partial<Record<ShadowKey, ShadowStat>>;

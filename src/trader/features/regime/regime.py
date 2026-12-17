@@ -76,7 +76,7 @@ def classify(
     agent_risk_off: bool = False,
     flow_weak: bool = False,
 ) -> RegimeSignals:
-    """종가는 날짜 오름차순(마지막이 최신). 봉이 부족한 지표는 False 로 둔다(보수적)."""
+    """부분 지표 조회도 허용한다. 저장·백테스트는 먼저 필수 종가 구간을 검증한다."""
     xs = [_f(c) for c in closes if c is not None]
     close = xs[-1] if xs else None
     ma = sum(xs[-cfg.ma_days :]) / cfg.ma_days if len(xs) >= cfg.ma_days else None
@@ -133,7 +133,57 @@ def next_state(
 
 
 def load(conn: sqlite3.Connection, market: str) -> dict | None:
-    return control.get_flag(conn, f"{FLAG_PREFIX}{market}")
+    try:
+        row = control.get_flag(conn, f"{FLAG_PREFIX}{market}")
+    except ValueError:
+        return None
+    return row if isinstance(row, dict) else None
+
+
+def required_closes(cfg: HedgeCfg) -> int:
+    """이동평균과 모멘텀·실현변동성을 함께 계산하는 데 필요한 최소 완성 일봉 수."""
+    return max(cfg.ma_days, cfg.momentum_days + 1)
+
+
+def _finite(value: Any) -> bool:
+    return (
+        isinstance(value, (int, float, Decimal)) and not isinstance(value, bool)
+        and math.isfinite(float(value))
+    )
+
+
+def _valid_window(closes: list, cfg: HedgeCfg) -> bool:
+    n = required_closes(cfg)
+    return len(closes) >= n and all(_finite(c) and c > 0 for c in closes[-n:])
+
+
+def unavailable_reason(row: dict, today: date) -> str | None:
+    """일반 현물 매수와 전략가 재판정에 쓸 당일 정량 국면인지 검사한다."""
+    if row.get("refresh_error"):
+        return f"국면 갱신 실패({row['refresh_error']})"
+    if row.get("state") not in ("bull", "neutral", "bear"):
+        return "국면 판정 기록 없음"
+    if row.get("asof") != today.isoformat():
+        return f"국면 기준일 불일치(시장 운영일 {today}, 기록 {row.get('asof') or '없음'})"
+    sig = row.get("signals")
+    if (
+        not isinstance(sig, dict)
+        or not all(isinstance(sig.get(k), bool) for k in ("ma_below", "momentum_weak", "vol_high"))
+        or not all(_finite(sig.get(k)) and sig[k] > 0 for k in ("close", "ma"))
+        or not _finite(sig.get("momentum"))
+        or not _finite(sig.get("realized_vol"))
+        or sig["realized_vol"] < 0
+        or (sig.get("vix") is not None and not _finite(sig["vix"]))
+    ):
+        return "국면 필수 지표 부족"
+    return None
+
+
+def record_failure(conn: sqlite3.Connection, market: str, reason: str) -> dict:
+    """마지막 성공일·국면·연속 일수는 그대로 두고 다음 성공까지 일반 매수만 보류한다."""
+    prev = load(conn, market) or {}
+    control.set_flag(conn, f"{FLAG_PREFIX}{market}", {**prev, "refresh_error": reason})
+    return {"error": reason}
 
 
 def update(
@@ -149,6 +199,10 @@ def update(
     flow_weak: bool = False,
 ) -> dict:
     """하루 1회: 지표 계산 → 히스테리시스 → 플래그 저장. 같은 날 재호출은 streak 을 겹치지 않음."""
+    if not _valid_window(closes, cfg):
+        return record_failure(conn, market, f"유효한 지수 완성 일봉 {required_closes(cfg)}개 필요")
+    if vix is not None and (not _finite(vix) or vix <= 0):
+        vix = None  # 보조 지표 결측 시 실현변동성으로 대체
     sig = classify(closes, cfg, vix=vix, agent_risk_off=agent_risk_off, flow_weak=flow_weak)
     return _apply(conn, market, sig, cfg=cfg, today=today, now=now)
 
@@ -165,7 +219,7 @@ def reapply(
     """저장된 오늘 지표에 전략가 신호만 바꿔 다시 판정한다(네트워크 없음). 오늘 판정이 없으면 None.
     데몬이 시장 세션 뒤에 부른다 — 같은 운영일 재판정이라 streak 이 겹치지 않는다."""
     prev = load(conn, market) or {}
-    if prev.get("asof") != today.isoformat() or not prev.get("signals"):
+    if unavailable_reason(prev, today):
         return None
     raw = {k: v for k, v in (prev.get("signals") or {}).items() if k != "agent_risk_off"}
     sig = RegimeSignals(**raw, agent_risk_off=agent_risk_off)
@@ -216,6 +270,8 @@ def backtest(
     cur: dict | None = None
     for d, c in rows:
         closes.append(_f(c))
+        if not _valid_window(closes, cfg):
+            continue
         sig = classify(closes, cfg, vix=(vix_by_date or {}).get(d))
         state, streak = next_state(state, streak, sig, cfg)
         if state == "bear" and cur is None:

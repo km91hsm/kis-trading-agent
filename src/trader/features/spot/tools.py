@@ -208,7 +208,23 @@ def _dir(ctx: ToolContext, ticker: str, market: str, d: date) -> Path:
 
 @_guarded
 def checkpoint_list(ctx: ToolContext, *, ticker: str, market: str, date: date) -> dict:
-    return {"ok": True, "stages": list_checkpoints(_dir(ctx, ticker, market, date))}
+    d = _dir(ctx, ticker, market, date)
+    stages = list_checkpoints(d)
+    result = {"ok": True, "stages": stages}
+    if sum(s.startswith(RESEARCH.report_prefix) for s in stages) >= MIN_REPORTS:
+        # 토론 소집 전에 summarize 를 시험 호출할 필요 없이 고정 정책과 실제 합의를 함께 확인한다.
+        result["can_skip_debate"] = False
+        if RESEARCH.completed_stage not in stages and not any(
+            s.startswith((RESEARCH.turn_prefix, RESEARCH.cross_turn_prefix)) for s in stages
+        ):
+            try:
+                policy = research_policy.get(ctx.conn, ctx.settings, d, RESEARCH)
+                result["can_skip_debate"] = (
+                    not research_policy.codex_slots(policy) and _consensus(ctx, d) is not None
+                )
+            except (research_policy.ResearchPolicyError, ValueError):
+                pass  # 정책 또는 리포트 오류가 있으면 생략 불가. 단계 목록은 계속 제공한다.
+    return result
 
 
 # --- 트레이더 컨텍스트 ------------------------------------------------------------
@@ -565,11 +581,17 @@ def checkpoint_read(
     if isinstance(out, dict):
         out = _compact_section(section, out)
         errors = [e for e in data.get("errors", []) if e.startswith(section + ".")]
+        context = tooling.compact_context(data)
+        saveticker = _section_data(context.get("saveticker"))
+        if not context.get("news_evidence") and not (
+            isinstance(saveticker, dict) and saveticker.get("report_evidence")
+        ):
+            context = _shrink(context, 2_000)
         out = {
             **out,
             "input_errors": errors,
             "meta": data.get("meta"),
-            "input_context": _shrink(tooling.compact_context(data), 2_000),
+            "input_context": context,
         }
         if section in ("fundamental", "sentiment"):  # 에이전트 md: "함께 오는 quote 는 현재가다"
             out["quote"] = (body.get("technical") or {}).get("quote")
@@ -714,12 +736,16 @@ def checkpoint_summarize(ctx: ToolContext, *, ticker: str, market: str, date: da
     }
 
 
-def _summarize_without_debate(ctx: ToolContext, d: Path) -> dict:
+def _consensus(ctx: ToolContext, d: Path) -> dict | None:
     cfg = ctx.settings.debate
-    consensus = None
-    if cfg.skip_on_consensus:
-        reports = [schemas.AnalystReport.model_validate(r) for r in _reports(d)]
-        consensus = summary_mod.analyst_consensus(reports, cfg.consensus_min_conviction)
+    if not cfg.skip_on_consensus:
+        return None
+    reports = [schemas.AnalystReport.model_validate(r) for r in _reports(d)]
+    return summary_mod.analyst_consensus(reports, cfg.consensus_min_conviction)
+
+
+def _summarize_without_debate(ctx: ToolContext, d: Path) -> dict:
+    consensus = _consensus(ctx, d)
     if consensus is None:
         return {
             "ok": False,
@@ -734,12 +760,20 @@ def _summarize_without_debate(ctx: ToolContext, d: Path) -> dict:
 # --- bundle: 서브에이전트 입력 묶음 (파이썬이 조립 → 오케스트레이터는 전문 전달만) ---------
 
 
+def _last_resume_round(stages: list[str]) -> int | None:
+    return max((int(m[1]) for s in stages if (m := _RESUME_RE.match(s))), default=None)
+
+
+def next_resume_stage(d: Path) -> str:
+    """이전 결정 중 가장 큰 번호의 다음 단계. 중간 번호가 없어도 기존 결정과 겹치지 않는다."""
+    return f"31_decision_r{(_last_resume_round(list_checkpoints(d)) or 0) + 1}"
+
+
 def _latest_decision_stage(d: Path) -> str | None:
     """오늘의 최신 결정 단계 (31_decision_r<n> 중 n 최대, 없으면 30_decision, 둘 다 없으면 None)."""
     stages = list_checkpoints(d)
-    rounds = [int(m.group(1)) for s in stages if (m := _RESUME_RE.match(s))]
-    if rounds:
-        return f"31_decision_r{max(rounds)}"
+    if (last := _last_resume_round(stages)) is not None:
+        return f"31_decision_r{last}"
     return "30_decision" if "30_decision" in stages else None
 
 

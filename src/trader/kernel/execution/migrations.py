@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import sqlite3
+
 from trader.kernel.execution.types import ORIGIN_CHECK
+from trader.kernel.ledger.db import now_iso
 from trader.kernel.ledger.migrations import Migration
 
 _ORIGINS_SQL = ",".join(f"'{o}'" for o in ORIGIN_CHECK)
@@ -133,4 +136,37 @@ EXECUTION_V20 = Migration(
     "execution_cash_available",
     statements=("ALTER TABLE account_nav ADD COLUMN cash_available TEXT",),
     owner="kernel",
+)
+
+
+def _observe_existing_fills(conn: sqlite3.Connection) -> None:
+    # 기존 누적량이 확실히 알려져 있던 최초의 증거는 이 버전으로 올리는 시점이다.
+    conn.execute("UPDATE fills SET observed_at=?", (now_iso(microseconds=True),))
+
+
+EXECUTION_V21 = Migration(
+    21,
+    "execution_fill_observation",
+    statements=("ALTER TABLE fills ADD COLUMN observed_at TEXT",),
+    fn=_observe_existing_fills,
+    owner="kernel/execution",
+)
+
+EXECUTION_V22 = Migration(
+    22,
+    "account_pnl_generations",
+    (
+        "ALTER TABLE account_nav ADD COLUMN account_registered_at TEXT",
+        "ALTER TABLE fills ADD COLUMN account_registered_at TEXT",
+        # 옛 웹 조작 이력은 보존 정리로 사라진다. 실제 마지막 등록/삭제만 영구 보관한다.
+        """INSERT INTO control(key,value,updated_at)
+           SELECT 'account_pnl:' || substr(l.key,9),
+                  json_object('since',l.at,'env',CASE WHEN json_valid(l.new)
+                      THEN json_extract(l.new,'$.env') END), l.at
+           FROM control_log l JOIN (
+               SELECT MAX(id) AS id FROM control_log
+               WHERE channel='web' AND key GLOB 'account:*' GROUP BY key
+           ) latest ON latest.id=l.id""",
+    ),
+    owner="kernel/execution",
 )

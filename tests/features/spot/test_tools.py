@@ -9,7 +9,7 @@ from decimal import Decimal
 
 import pytest
 
-from tests.features.spot.conftest import T0, D, make_account
+from tests.features.spot.conftest import T0, D, make_account, seed_regime
 from tests.features.spot.helpers import ok_decision, ok_report, ok_turn
 from trader.features.accounts import api as accounts_api
 from trader.features.spot import tools
@@ -637,6 +637,7 @@ def test_market_dir_helper_creates_dir(project):
 
 def _ready_for_submit(ctx, project):
     """보고서 2개·토론·요약·00_inputs 를 만들어 submit-decision 전제조건을 채운다."""
+    ctx.ports = {**ctx.ports, "regime": seed_regime(ctx.conn, ctx.settings)}
     _inputs(project)
     for role in ("technical", "fundamental"):
         tools.checkpoint_write(
@@ -851,6 +852,7 @@ def _cash_brokers(ctx):
 
 def _ready_for_submit(ctx, project):
     """보고서 2개·토론·요약·00_inputs 를 만들어 submit-decision 전제조건을 채운다."""
+    ctx.ports = {**ctx.ports, "regime": seed_regime(ctx.conn, ctx.settings)}
     _inputs(project)
     for role in ("technical", "fundamental"):
         tools.checkpoint_write(
@@ -1552,6 +1554,7 @@ def test_trader_context_manual_policy_is_independent_of_original_ai(ctx, ports):
 
     from trader.kernel.ledger import control
     ctx.ports = ports
+    seed_regime(ctx.conn, ctx.settings)
     ai = {"date": D.isoformat(), "stance": "RISK_OFF", "confidence": 0.4,
           "rationale": "원본 판단", "hedge_weight": 0.1}
     control.set_flag(ctx.conn, "market_view:KR", ai)
@@ -1562,3 +1565,21 @@ def test_trader_context_manual_policy_is_independent_of_original_ai(ctx, ports):
     assert got["risk_policy"]["effective"]["max_position_pct"] == 0.1
     assert got["market_view"]["stance"] == "RISK_OFF" and got["market_view"]["confidence"] == 0.4
     assert control.get_flag(ctx.conn, "market_view:KR") == ai
+
+
+@pytest.mark.parametrize("required", [True, False])
+def test_checkpoint_list_tells_orchestrator_when_consensus_can_skip_debate(
+    ctx, project, monkeypatch, required
+):
+    from trader.features.spot.research import RESEARCH
+    from trader.kernel.session import research_policy
+
+    monkeypatch.delenv("FAKE_CLAUDE", raising=False)
+    ctx.settings.llm.codex_debate.enabled = required
+    ctx.settings.llm.codex_debate.usage_throttle = False
+    d = _inputs(project)
+    research_policy.start(ctx.conn, ctx.settings, d, RESEARCH, now=T0)
+    _write_reports(ctx, ["BUY"] * 4)
+    result = tools.checkpoint_list(ctx, ticker="005930", market="KR", date=D)
+    assert result["can_skip_debate"] is (not required)
+    assert "25_research_summary" not in result["stages"]

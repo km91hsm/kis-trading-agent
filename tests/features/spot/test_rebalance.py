@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests.features.spot.approval_helpers import Sent
-from tests.features.spot.conftest import ectx, make_account
+from tests.features.spot.conftest import ectx, make_account, seed_regime
 from trader.features.accounts import modes
 from trader.features.accounts.ports import AccountsPortImpl
 from trader.features.accounts.settings import to_broker_account
@@ -129,6 +129,7 @@ def ctx(conn, project, settings, ports):
     broker = FakeBroker(
         to_broker_account(acct), positions=[_pos("005930", 30), _pos("000660", 2)], cash=CASH
     )
+    seed_regime(conn, settings, NOW)
     c = ectx(ports, settings, conn, [acct], {acct.id: broker})
     c.now = lambda: NOW
     return c
@@ -403,6 +404,7 @@ def test_rebalance_body_without_market_client_skips(project, conn, settings, por
 
 
 def test_rebalance_body_orders_and_notifies(project, conn, settings, ports):
+    seed_regime(conn, settings, NOW)
     _seed(conn)
     port, broker = _port(FakeMarket(prices=PRICES))
     sent = Sent()

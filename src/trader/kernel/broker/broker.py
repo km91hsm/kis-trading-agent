@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any
@@ -24,13 +25,12 @@ from trader.kernel.broker.models import (
     Position,
 )
 from trader.kernel.broker.ticks import is_on_tick
-from trader.kernel.broker.tr_ids import path
+from trader.kernel.broker.tr_ids import path, tr_id
 from trader.kernel.config.time import KST, MARKET_TZ
 
 logger = logging.getLogger("trader.broker")
 
-# US 잔고·체결은 거래소 코드별로 조회된다(NASD 고정이면 NYSE·AMEX 보유분이 보이지 않아 손절·헤지
-# 해제·체결 동기화가 전부 빠진다) → 세 거래소를 모두 돌려 합친다. 모의 2/s 라 잔고 1회당 3호출.
+# 모의 잔고는 거래소마다 조회한다. 실전 잔고와 주문 목록은 기존의 거래소별 조회를 유지한다.
 US_EXCHANGE_CODES = ("NASD", "NYSE", "AMEX")
 US_EXCHANGE_CODE = US_EXCHANGE_CODES[0]  # 호환용
 
@@ -39,6 +39,20 @@ def _name(v: Any) -> str | None:
     """잔고 응답의 종목명. 빈 값은 None."""
     s = str(v or "").strip()
     return s or None
+
+
+def _validate_paper_row(
+    row: dict, tr_name: str, identifiers: tuple[str, ...], quantities: tuple[str, ...]
+) -> None:
+    """모의 미국 조회에서 행을 지우거나 주문 확정을 바꿀 수 있는 필드를 검사한다."""
+    for field in identifiers:
+        value = row.get(field)
+        if not isinstance(value, str) or not value.strip():
+            raise KisApiError("INCOMPLETE", f"식별자 누락 ({field})", tr_id(tr_name, "paper"))
+    for field in quantities:
+        # 정수 주식만 다룬다. KIS가 소수점을 붙여 보낸 정수와 명시적 0도 정상이다.
+        if not re.fullmatch(r"[0-9]+(?:\.0+)?", str(row.get(field)).strip()):
+            raise KisApiError("INCOMPLETE", f"수량 확인 불가 ({field})", tr_id(tr_name, "paper"))
 
 
 class KisBroker:
@@ -79,7 +93,7 @@ class KisBroker:
         return self._client.get_pages(path("DOM_BALANCE"), "DOM_BALANCE", params)
 
     def _balance_us(self) -> dict:
-        """세 거래소 잔고를 합친다(output1 은 종목·거래소로 중복 제거, output2 는 첫 응답)."""
+        """세 거래소 잔고를 조회한 뒤 종목·거래소로 중복을 제거한다."""
         merged: dict = {"output1": [], "output2": None}
         seen: set[tuple[str, str]] = set()
         for code in US_EXCHANGE_CODES:
@@ -95,8 +109,11 @@ class KisBroker:
                 "OVS_BALANCE",
                 params,
                 ctx_keys=("CTX_AREA_FK200", "CTX_AREA_NK200"),
+                strict=self.account.env == "paper",
             )
             for r in _rows(data.get("output1")):
+                if self.account.env == "paper":
+                    _validate_paper_row(r, "OVS_BALANCE", ("ovrs_pdno",), ("ovrs_cblc_qty",))
                 key = (str(r.get("ovrs_pdno") or ""), str(r.get("ovrs_excg_cd") or code))
                 if key in seen:
                     continue
@@ -205,7 +222,7 @@ class KisBroker:
 
     def _ccld_rows(self, market: Market, d: date, *, filled_only: bool) -> list[dict]:
         """당일 주문·체결 조회의 원본 행. KR 은 `CCLD_DVSN`(01 체결만 / 00 전체)로 거르고, US 는
-        늘 전체를 받아 거래소 3곳 응답의 중복을 걷어 낸다."""
+        모의는 해외 전체, 실전은 거래소별로 조회해 미국 주문만 돌려준다."""
         self._check_market(market)
         ymd = d.strftime("%Y%m%d")
         if market == "KR":
@@ -228,9 +245,10 @@ class KisBroker:
                 path("DOM_CCLD"), "DOM_CCLD", params, strict=not filled_only
             )
             return _rows(data.get("output1"))
+        paper = self.account.env == "paper"
         seen_us: set[tuple[str, str, str]] = set()
         rows_us: list[dict] = []
-        for code in US_EXCHANGE_CODES:
+        for code in ("",) if paper else US_EXCHANGE_CODES:
             params = {
                 **self._acct(),
                 "PDNO": "",
@@ -252,9 +270,29 @@ class KisBroker:
                 params,
                 ctx_keys=("CTX_AREA_FK200", "CTX_AREA_NK200"),
                 output_key="output",
-                strict=not filled_only,  # 주문 목록은 잘리면 "없음" 으로 오판한다
+                strict=paper or not filled_only,
             )
             for r in _rows(data.get("output")):
+                if paper:
+                    # 모의는 거래소 지정이 안 돼 해외 전체가 온다. 시장 불명은 주문 만료도 보류한다.
+                    exchange = str(r.get("ovrs_excg_cd") or "").strip().upper()
+                    if exchange in {"SEHK", "SHAA", "SZAA", "TKSE", "HASE", "VNSE"}:
+                        continue
+                    if exchange not in US_EXCHANGE_CODES and exchange not in US_ORDER_EXCHANGE:
+                        raise KisApiError(
+                            "INCOMPLETE",
+                            "모의 주문의 거래소를 확인할 수 없습니다",
+                            tr_id("OVS_CCLD_US", "paper"),
+                        )
+                    _validate_paper_row(
+                        r, "OVS_CCLD_US", ("odno", "pdno"), ("ft_ord_qty", "ft_ccld_qty")
+                    )
+                    if r.get("sll_buy_dvsn_cd") not in ("01", "02"):
+                        raise KisApiError(
+                            "INCOMPLETE",
+                            "모의 주문 매매 구분 확인 불가 (sll_buy_dvsn_cd)",
+                            tr_id("OVS_CCLD_US", "paper"),
+                        )
                 key = (
                     str(r.get("odno") or ""),
                     str(r.get("pdno") or ""),

@@ -91,15 +91,17 @@ def sync_all(ctx) -> dict:
         ectx = executor.exec_ctx_from(
             ctx.settings, conn, ctx.ports.get("accounts"), notifier, ctx.now, ctx.state
         )
+        asof = ctx.now()
         for a in ectx.accounts:
             b = ectx.brokers.get(a.id)
             if b is None or getattr(a, "asset", "stock") != "stock":
                 continue
             try:
                 # US 체결은 ET 날짜로 조회해야 한다 (07:10 KST 는 전날 ET) → 시장별 현지 날짜
-                r = fills.sync_fills(conn, b, a, ctx.now(), now=ctx.now, notifier=notifier)
+                r = fills.sync_fills(conn, b, a, asof, now=ctx.now, notifier=notifier)
                 out[a.id] = r
-                failures += [f"{a.id} {m}" for m in r.get("failed_markets") or []]
+                for m in r.get("failed_markets") or []:
+                    failures.append(f"{a.id} {m} {r['date'][m]} {r['read_errors'][m]}")
             except Exception as e:  # noqa: BLE001 - 한 계좌의 실패가 다른 계좌를 막지 않는다
                 logger.warning("체결 동기화 실패 %s: %s", a.id, e)
                 out[a.id] = {"error": f"{type(e).__name__}: {e}"}
@@ -107,14 +109,23 @@ def sync_all(ctx) -> dict:
                 continue
             for m in a.markets:
                 one = a.model_copy(update={"markets": [m]})
-                for day in fills.stale_open_days(conn, a.id, m, run_date_for(m, ctx.now())):
+                for day in fills.stale_open_days(
+                    conn,
+                    a.id,
+                    m,
+                    run_date_for(m, asof),
+                    now=asof,
+                    paper=a.env == "paper",
+                    registered_at=a.registered_at,
+                ):
                     try:
                         past = fills.sync_fills(conn, b, one, day, now=ctx.now, notifier=notifier)
                     except Exception as e:  # noqa: BLE001
                         failures.append(f"{a.id} {m} {day} ({type(e).__name__})")
                         continue
                     out.setdefault(f"{a.id}:lookback", []).append(past)
-                    failures += [f"{a.id} {x} {day}" for x in past.get("failed_markets") or []]
+                    for x in past.get("failed_markets") or []:
+                        failures.append(f"{a.id} {x} {day} {past['read_errors'][x]}")
     finally:
         conn.close()
     if failures:

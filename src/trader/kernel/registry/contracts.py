@@ -9,7 +9,13 @@ from collections.abc import Iterable, Sequence
 from pathlib import Path
 
 from trader.kernel.daemon.migrations import QUEUE
-from trader.kernel.execution.migrations import EXECUTION, EXECUTION_V7, EXECUTION_V20
+from trader.kernel.execution.migrations import (
+    EXECUTION,
+    EXECUTION_V7,
+    EXECUTION_V20,
+    EXECUTION_V21,
+    EXECUTION_V22,
+)
 from trader.kernel.execution.types import ORIGIN_CHECK
 from trader.kernel.lane.types import LANES
 from trader.kernel.ledger.db import LedgerError
@@ -17,7 +23,7 @@ from trader.kernel.ledger.migrations import KERNEL, WEB, Migration
 from trader.kernel.ledger.migrations import check as check_migrations
 from trader.kernel.ops.types import RESERVED_AREA_KEYS
 from trader.kernel.registry.types import Feature
-from trader.kernel.session.migrations import RESEARCH, RESEARCH_FAILOVER, SESSION
+from trader.kernel.session.migrations import RESEARCH, RESEARCH_FAILOVER, RESEARCH_PURPOSE, SESSION
 
 # 다른 기능에서 import 할 수 있는 유일한 공개면.
 GATE_NAMES = ("market", "monitor", "session")
@@ -32,10 +38,13 @@ KERNEL_MODULES: list[Migration] = [
     EXECUTION,
     EXECUTION_V7,
     EXECUTION_V20,
+    EXECUTION_V21,
+    EXECUTION_V22,
     QUEUE,
     WEB,
     RESEARCH,
     RESEARCH_FAILOVER,
+    RESEARCH_PURPOSE,
 ]
 
 

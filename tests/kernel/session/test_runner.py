@@ -889,7 +889,7 @@ def test_nested_codex_group_is_terminated_when_tool_parent_receives_sigterm(tmp_
                 pass
 
 
-def _cross_run(project, conn, first, *, cancel=None):
+def _cross_run(project, conn, first, *, cancel=None, complete=False):
     """교차 토론 세션 — 첫 실행은 `first(ctx)` 를 부르고 성공처럼 끝나며(필수 토론 미완료로 실패),
     이후 실행은 그대로 성공. (결과, 실행별 프롬프트 목록)."""
     from trader.features.spot.session_kinds import AGENTS as SPOT_AGENTS
@@ -903,6 +903,12 @@ def _cross_run(project, conn, first, *, cancel=None):
         prompts.append(cmd[cmd.index("--append-system-prompt") + 1])
         if len(prompts) == 1:
             first(ctx)
+        elif complete:
+            from trader.features.spot.fake import fake_decision
+            from trader.kernel.session.run_store import checkpoint_payload
+
+            d = run_dir(D, "KR", "005930", ctx.state)
+            write_checkpoint(d, "30_decision", checkpoint_payload(fake_decision("005930")))
         return _ok_result()
 
     result = run_session(spec(), ANALYZE, ctx, agents=ag.by_name(SPOT_AGENTS), runner=fake,
@@ -921,10 +927,14 @@ def test_codex_mid_failure_reruns_once_with_claude(project, conn):
         d = run_dir(D, "KR", "005930", ctx.state)
         research_policy.mark_codex_failed(conn, d, RESEARCH, reason="턴 거부", now=T0)
 
-    result, prompts = _cross_run(project, conn, mark)
+    result, prompts = _cross_run(project, conn, mark, complete=True)
     assert len(prompts) == 2
     assert result.ok
     assert "codex-turn" in prompts[0] and "codex-turn" not in prompts[1]  # 두 번째는 Claude 2인
+    failed, retry = conn.execute("SELECT * FROM runs ORDER BY id").fetchall()
+    assert failed["status"] == "error" and retry["status"] == "ok"
+    assert json.loads(retry["result_json"] or "{}").get("retry_of_run_id") == failed["id"]
+    assert json.loads(retry["result_json"])["retry_mode"] == "claude_only"
 
 
 def test_incomplete_debate_without_codex_mark_reruns_once(project, conn):
@@ -935,6 +945,9 @@ def test_incomplete_debate_without_codex_mark_reruns_once(project, conn):
     assert len(prompts) == 2
     assert "codex-turn" in prompts[1]  # 표시가 없으니 교차 토론 그대로
     assert not result.ok and "필수 토론 미완료" in result.error
+    for row in conn.execute("SELECT * FROM runs"):
+        assert row["status"] == "error"
+        assert "retry_of_run_id" not in json.loads(row["result_json"] or "{}")
 
 
 def test_cancelled_incomplete_debate_is_not_rerun(project, conn):
@@ -995,3 +1008,116 @@ def test_run_session_passes_oauth_token_from_env_file(project, conn, monkeypatch
     assert _run(spec(), make_ctx(project, conn), runner=fake_runner).ok
     assert seen["env"]["CLAUDE_CODE_OAUTH_TOKEN"] == "tok"
     assert seen["env"]["PATH"].split(os.pathsep)[0] == str(Path(sys.executable).parent)
+
+
+def _spot_result(ctx, sp, on_call):
+    from trader.features.spot.session_kinds import AGENTS as SPOT_AGENTS
+    from trader.features.spot.session_kinds import ANALYZE, RESUME
+
+    def simulate(cmd, **kwargs):
+        on_call(cmd[cmd.index("--append-system-prompt") + 1])
+        return _ok_result()
+
+    return run_session(
+        sp, RESUME if sp.kind == "resume" else ANALYZE, ctx,
+        agents=ag.by_name(SPOT_AGENTS), runner=simulate, claude_bin=Path("/fake/claude"),
+    )
+
+
+@pytest.mark.parametrize("outcome", ["missing", "empty", "invalid", "corrupt", "other_ticker"])
+def test_spot_result_requires_valid_decision_even_when_claude_reports_success(
+    project, conn, outcome
+):
+    from trader.features.spot.fake import fake_decision
+    from trader.kernel.session.run_store import checkpoint_payload
+
+    ctx = make_ctx(project, conn)
+    d = run_dir(D, "KR", "005930", ctx.state)
+    if outcome == "corrupt":
+        (d / "30_decision.json").write_text("{", encoding="utf-8")
+    elif outcome != "missing":
+        data = {"empty": {}, "invalid": {"action": "HOLD"}, "other_ticker": fake_decision("B")}
+        write_checkpoint(d, "30_decision", checkpoint_payload(data[outcome]))
+
+    result = _spot_result(ctx, spec(), lambda p: None)
+    assert not result.ok and "30_decision" in result.error
+    assert [r[0] for r in conn.execute("SELECT status FROM runs")] == ["error"]
+    call = conn.execute("SELECT status,cost_usd,num_turns FROM agent_calls").fetchone()
+    assert call["status"] == "error" and float(call["cost_usd"]) == 0.42 and call["num_turns"] == 9
+
+
+def test_resume_needs_a_new_decision_for_each_trigger(project, conn):
+    from trader.features.spot.fake import fake_decision
+    from trader.kernel.session.run_store import checkpoint_payload
+
+    ctx = make_ctx(project, conn, llm=_codex_on())
+    d = run_dir(D, "KR", "005930", ctx.state)
+    cp = checkpoint_payload(fake_decision("005930"))
+    write_checkpoint(d, "30_decision", cp)
+    # 기존 결정이 있는 재실행은 원래 토론을 요구하지 않고 미실행 계좌 재개 기회를 준다.
+    assert _spot_result(ctx, spec(), lambda p: None).ok
+    write_checkpoint(d, "31_decision_r1", cp)
+    sp = spec(kind="resume", extra={"trigger": {"kind": "news"}})
+    result = _spot_result(ctx, sp, lambda p: None)
+    assert not result.ok and "31_decision_r2" in result.error
+    assert _spot_result(ctx, sp, lambda p: write_checkpoint(d, "31_decision_r2", cp)).ok
+    assert _spot_result(ctx, sp, lambda p: write_checkpoint(d, "31_decision_r3", cp)).ok
+
+
+def test_codex_failover_without_decision_is_failure(project, conn):
+    from trader.features.spot.research import RESEARCH
+    from trader.kernel.session import research_policy
+
+    def mark(ctx):
+        d = run_dir(D, "KR", "005930", ctx.state)
+        research_policy.mark_codex_failed(conn, d, RESEARCH, reason="턴 거부", now=T0)
+
+    result, prompts = _cross_run(project, conn, mark)
+    assert len(prompts) == 2
+    assert not result.ok and "30_decision" in result.error
+    assert [r[0] for r in conn.execute("SELECT status FROM runs")] == ["error", "error"]
+
+
+def test_resume_timeouts_do_not_block_the_daily_analysis(project, conn):
+    from trader.kernel.ledger import runs
+
+    ctx = make_ctx(project, conn)
+    for _ in range(2):
+        rid = runs.start(conn, "resume", "KR")
+        cid = calls.start_call(conn, rid, agent=calls.ORCHESTRATOR, model="sonnet", ticker="005930",
+                               market="KR", session_id="x", now=T0)
+        calls.finish_call(conn, cid, status="error", error="세션 타임아웃 (600s)")
+        runs.finish(conn, rid, "error")
+    assert _run(spec(), ctx, kind=_kind(retry_guard=True), runner=lambda *a, **k: _ok_result()).ok
+
+
+def test_timeouts_do_not_prevent_idempotent_submit_for_saved_decision(project, conn):
+    from trader.features.spot.fake import fake_decision
+    from trader.kernel.session.run_store import checkpoint_payload
+
+    ctx = make_ctx(project, conn)
+    _seed_two_timeouts(conn)
+    d = run_dir(D, "KR", "005930", ctx.state)
+    write_checkpoint(d, "30_decision", checkpoint_payload(fake_decision("005930")))
+    assert _spot_result(ctx, spec(), lambda p: None).ok
+
+
+def test_resume_only_receives_reevaluation_instructions(project, conn):
+    from trader.features.spot.fake import fake_decision
+    from trader.kernel.session.run_store import checkpoint_payload
+
+    ctx = make_ctx(project, conn)
+    d = run_dir(D, "KR", "005930", ctx.state)
+    cp = checkpoint_payload(fake_decision("005930"))
+    write_checkpoint(d, "30_decision", cp)
+    write_checkpoint(d, "31_decision_r3", cp)
+    prompts = []
+
+    def submit(prompt):
+        prompts.append(prompt)
+        write_checkpoint(d, "31_decision_r4", cp)
+
+    sp = spec(kind="resume", extra={"trigger": {"kind": "news"}})
+    assert _spot_result(ctx, sp, submit).ok
+    assert "submit-decision" in prompts[0] and "31_decision_r<n>" in prompts[0]
+    assert "checkpoint summarize" not in prompts[0] and "checkpoint write" not in prompts[0]

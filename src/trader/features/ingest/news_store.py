@@ -119,6 +119,19 @@ def insert_items(
     return n
 
 
+def _observe_fulltext(conn, items, cfg, market, now, sources):
+    if cfg.fulltext_from is None:
+        return
+    from trader.features.ingest.fulltext import observe_collected
+
+    try:
+        observe_collected(items, market=market, since=cfg.fulltext_from, asof=now(), conn=conn)
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        # 시장 원장에 수신한 기사들은 다음 전문 수집 잡이 다시 발견한다.
+        sources["fulltext"] = type(exc).__name__
+        logger.warning("뉴스 전문 대기열 연결 실패: %s", type(exc).__name__)
+
+
 def collect(
     conn: sqlite3.Connection,
     cfg: NewsCfg,
@@ -146,6 +159,7 @@ def collect(
                 inserted += insert_items(
                     conn, items, market=market, source="google_rss", query=q, lang=lang, names=names
                 )
+                _observe_fulltext(conn, items, cfg, market, now, sources)
             sources.setdefault("google_rss", "ok")
         if cfg.naver and market == "KR":
             if not (secrets.NAVER_CLIENT_ID and secrets.NAVER_CLIENT_SECRET):
@@ -163,6 +177,7 @@ def collect(
                     inserted += insert_items(
                         conn, items, market=market, source="naver", query=q, lang=lang, names=names
                     )
+                    _observe_fulltext(conn, items, cfg, market, now, sources)
                 sources.setdefault("naver", "ok")
     return {"market": market, "queries": len(queries), "inserted": inserted, "sources": sources}
 

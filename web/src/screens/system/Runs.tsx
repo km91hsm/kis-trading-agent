@@ -69,6 +69,9 @@ export function Runs() {
       { key: "duration", label: "소요", width: "10%", align: "num" },
       { key: "error", label: "오류 이력", width: "34%", long: true, render: (r) => <>
         {r.error ?? ""}
+        {r.followup_run_id ? <p className="data-muted">{r.retry_mode === "claude_only"
+          ? `Claude 재시도 #${r.followup_run_id} 성공 · Codex 상태는 별도 확인`
+          : `자동 재시도 #${r.followup_run_id} 성공`}</p> : null}
         {r.followup_at ? <p className="data-muted">후속 정상 시각 {fmtWhen(r.followup_at)}</p> : null}
         {r.scope_confirmed === false && r.tone === "fail" ? <p className="data-muted">대상 범위 미확인 — 후속 정상 연결 보류</p> : null}
       </> },
@@ -107,7 +110,7 @@ export function Runs() {
           CSV
         </a>
       </div>
-      <p className="data-muted">중단은 종료 요청으로 멈춘 이력입니다. 후속 정상은 같은 대상 범위에서 나중에 시작한 실행이 완료된 기록이며, 원인 해결을 보장하지 않습니다. 원문 오류는 그대로 남깁니다.</p>
+      <p className="data-muted">중단은 종료 요청으로 멈춘 이력입니다. 후속 정상은 같은 작업의 자동 재시도나 같은 대상의 후속 실행이 성공했다는 뜻이며, 원인 해결을 보장하지 않습니다. 원문 오류는 그대로 남깁니다.</p>
       {body(runs, "실행 기록", (rs) => (
         <PagedRuns rows={runRows(rs)} columns={columns} />
       ))}

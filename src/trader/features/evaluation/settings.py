@@ -61,8 +61,27 @@ class WeeklyAt(BaseModel):
     tz: str | None = None
 
 
-SECTIONS = (Section("settings", "memory", MemorySettings, MemorySettings),)
+class PolicyTrial(BaseModel):
+    """주문 경로와 독립된 가상 정책 평가. AI 호출은 명시적으로 켤 때만 허용한다."""
+
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool = False
+    claude_daily_cap: int = Field(default=4, ge=0, le=20)
+    timeout_s: int = Field(default=300, ge=30, le=900)
+
+
+class TrialSchedule(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    kr: list[str | MarketAt] = ["06:55", "07:50"]
+    us: list[str | MarketAt] = [MarketAt(time=t, tz="America/New_York") for t in ("07:55", "08:50")]
+
+
+SECTIONS = (
+    Section("settings", "memory", MemorySettings, MemorySettings),
+    Section("settings", "policy_trial", PolicyTrial, PolicyTrial),
+)
 SCHEDULE_SECTIONS = (
+    Section("schedule", "policy_trial", TrialSchedule, TrialSchedule),
     Section("schedule", "reflect", str, lambda: "16:30"),
     Section("schedule", "daily_report", DailyReportSchedule, DailyReportSchedule),
     Section("schedule", "paper_review", WeeklyAt, lambda: WeeklyAt(time="09:00", days="sat")),

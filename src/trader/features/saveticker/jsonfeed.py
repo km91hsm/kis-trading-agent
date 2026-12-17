@@ -35,7 +35,7 @@ def body_text(value):
         return "\n".join(filter(None, (body_text(x) for x in value)))
     if isinstance(value, dict):
         if "text" in value:
-            return str(value["text"])
+            return value["text"] if isinstance(value["text"], str) else ""
         children = value.get("children", value.get("content", value.get("body", [])))
         if isinstance(children, str):
             return body_text(children)

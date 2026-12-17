@@ -8,6 +8,7 @@ ops_check:
 ledger_backup: "17:10"   # 원장 백업(KST, 매일): 14일치 일별 + 8주치 월요일 보관
 retention: "17:20"   # 보존 정리(KST, 매일): settings ops.retention_days 보다 오래된 산출물·기록 삭제
 news_collect:
+  fulltext_interval_s: 60  # 전문 수집·분석 대기열 처리 주기(초)
   interval_s: 1800   # 시장 뉴스 저장소 수집 주기(초)
   saveticker_interval_s: 60  # 로컬 세이브티커 뉴스 반영 주기(초)
 names_fill:
@@ -53,3 +54,11 @@ fo: {kr: {session: "08:20", monitor: {start: "08:45", end: "15:45", interval_s: 
 
 market_activity:
   interval_s: 30  # KIS 시장 활동 수집 주기. API 원천의 실시간성·지연을 보장하지 않음
+
+saveticker_reports:
+  interval_s: 300  # 미처리 PDF 한 건 점검 주기(초)
+
+# 일일 피처 갱신 뒤, 해당 시장 개장 전의 독립 가상 평가
+policy_trial:
+  kr: ["06:55", "07:50"]
+  us: [{time: "07:55", tz: America/New_York}, {time: "08:50", tz: America/New_York}]

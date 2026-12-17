@@ -128,6 +128,43 @@ def test_codex_failures_record_error_without_fallback(conn, monkeypatch, failure
     assert row["status"] == "error" and "secret stderr" not in row["error"]
 
 
+@pytest.mark.parametrize(("events", "stderr", "category"), [
+    ([{"type": "turn.failed", "error": {"message": "unexpected status 401 Unauthorized PRIVATE"}}],
+     "", "인증 거부"),
+    ([{"type": "turn.failed", "error": {"code": "usage_limit_reached", "message": "PRIVATE"}}],
+     "", "사용 한도 도달"),
+    ([{"type": "turn.failed", "error": {"message": "unknown PRIVATE"}}],
+     "WARN workspace routing discovery failed, falling back", None),
+    ([], "WARN 401 Unauthorized; refreshed credentials\nERROR 429 Too Many Requests",
+     "요청 빈도 제한"),
+    ([], "error: unexpected argument '--example' found PRIVATE", "CLI 실행 옵션 오류"),
+    ([{"type": "error", "message": "workspace routing discovery failed: PRIVATE"}],
+     "", "연결 실패"),
+    ([{"type": "turn.failed", "error": {"message": "invalid_json_schema PRIVATE"}}],
+     "", "출력 스키마 거부"),
+    ([{"type": "item.completed", "item": {"text": "invalid_json_schema PRIVATE"}}],
+     "some unknown issue PRIVATE", None),
+])
+def test_cli_failure_keeps_only_recognized_reason(conn, monkeypatch, events, stderr, category):
+    from trader.kernel.session import codex
+
+    monkeypatch.delenv("FAKE_CLAUDE", raising=False)
+    stdout = "\n".join(json.dumps(event) for event in events)
+    with pytest.raises(codex.CodexError) as caught:
+        codex.run_turn(
+            conn, settings=enabled_settings(), policy_hash="p", data=_side_data("bear"),
+            now=NOW, bin_path=Path("/fake/codex"),
+            runner=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, stdout, stderr),
+        )
+    saved = conn.execute("SELECT error FROM research_calls").fetchone()["error"]
+    assert saved == str(caught.value)
+    assert "PRIVATE" not in saved
+    if category:
+        assert category in saved
+    else:
+        assert saved == "Codex 비정상 종료(exit=1) (단계: 실행)"
+
+
 def test_fake_claude_never_launches_codex(conn, monkeypatch):
     from trader.kernel.session import codex
 

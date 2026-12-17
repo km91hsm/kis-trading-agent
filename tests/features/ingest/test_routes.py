@@ -339,3 +339,10 @@ def test_api_news_filters_by_source_group(project):
     assert titles("&source=saveticker&limit=1&ticker=005930") == []
     assert len(titles("")) == 3
     assert c.get("/api/news?market=KR&source=evil").status_code == 422
+
+
+def test_article_fulltext_view_is_read_only_and_off_until_configured(project):
+    response = _client(project).get("/api/news/fulltext?market=KR")
+    assert response.status_code == 200
+    assert response.json() == {"since": None, "counts": None, "items": []}
+    assert not (project / "state/news-fulltext/news-analysis.sqlite3").exists()

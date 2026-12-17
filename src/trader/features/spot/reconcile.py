@@ -86,6 +86,7 @@ def reconcile_account(
         xledger.snapshot_positions(
             conn,
             account_id=account.id,
+            account_registered_at=getattr(account, "registered_at", None),
             d=today,
             market=market,
             nav=nav,

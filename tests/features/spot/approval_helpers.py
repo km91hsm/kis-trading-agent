@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 
 from tests.features.accounts.conftest import make_account
-from tests.features.spot.conftest import PRICE, D
+from tests.features.spot.conftest import PRICE, D, seed_regime
 from tests.features.spot.helpers import ok_decision
 from trader.features.accounts import modes
 from trader.features.accounts.ports import AccountsPortImpl
@@ -55,13 +55,15 @@ def make_pending(
     """approve 모드 계좌의 승인 요청을 만들고 id 를 돌려준다. notifier 는 승인 알림을 받는다."""
     acct = next(a for a in accounts if a.id == account_id)
     modes.set_account_mode(conn, acct, "approve")
+    clock = now or (lambda: datetime.now(UTC))
     ectx = executor.exec_ctx_from(
         settings,
         conn,
         make_port(accounts, brokers),
         notifier or Sent(),
-        now or (lambda: datetime.now(UTC)),
+        clock,
         None,
+        ports={"regime": seed_regime(conn, settings, clock())},
     )
     dec = Decision(**ok_decision())
     spot_ledger.ingest_checkpoint(
