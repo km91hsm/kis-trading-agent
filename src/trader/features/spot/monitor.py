@@ -1,5 +1,6 @@
 """장중 모니터 (스펙 §5.2): 손절은 파이썬이 즉시 매도, 그 밖의 신호는 triggers 기록 → 재평가 세션.
 
+- 신규 전략 체결분: 기존 즉시 보호 손절을 유지하고 전일 종가 손절·보유 만기는 마감에 청산한다.
 - 손절선: 보유 기간 중 결정들의 손절 바닥(`spot.ledger.max_stop_since`)과 최신 결정 손절가 중 높은
   값, 둘 다 없으면 평단 × (1 + risk.stop_loss_pct) — 판정 규칙은 `monitor_rules`(순수 함수).
 - 트리거: take_profit 도달, 프로필 임계 급등락, `invalidation_rules`, 단기 정기 재평가.
@@ -19,7 +20,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
-from trader.features.spot import executor, fills, horizon, labels, resume
+from trader.features.spot import executor, fills, horizon, labels, resume, rules, strategy_lots
 from trader.features.spot import ledger as spot_ledger
 from trader.features.spot.excluded import excluded_tickers
 from trader.features.spot.monitor_rules import (
@@ -35,6 +36,7 @@ from trader.features.spot.settings import HorizonProfile
 from trader.kernel.broker.errors import KisApiError
 from trader.kernel.broker.models import Position
 from trader.kernel.broker.ticks import quantize_price
+from trader.kernel.config import market_hours
 from trader.kernel.config.time import KST, MARKET_TZ
 from trader.kernel.execution import core
 from trader.kernel.execution import ledger as xledger
@@ -124,7 +126,7 @@ def _stop_loss_decision(ticker: str, market: str, quote: Decimal, sig: Signal) -
         take_profit=None,
         horizon_days=1,
         confidence=1.0,
-        rationale=(
+        rationale=sig.detail.get("reason") or (
             f"손절선 도달: 현재가 {quote} ≤ 손절선 {sig.detail.get('level')} (파이썬 즉시 매도)"
         ),
         invalidation_conditions=[],
@@ -247,7 +249,7 @@ def monitor_once(ctx: MonitorContext, *, market: str, today: date) -> dict:
                 result["skipped_excluded"] = result.get("skipped_excluded", 0) + 1
                 continue
             try:
-                _check_one(ctx, account, market, pos, today, quotes, pending, result)
+                _check_one(ctx, account, market, pos, today, quotes, pending, result, leg_qty)
             except Exception as e:  # noqa: BLE001 - 한 종목 오류가 다른 종목 손절 점검을 막지 않는다
                 logger.exception("종목 점검 실패 %s %s %s", account.id, market, pos.ticker)
                 result.setdefault("errors", []).append(
@@ -282,6 +284,48 @@ def _track_blind(ctx: MonitorContext, market: str, unchecked: list[str]) -> None
         )
 
 
+def _strategy_signal(
+    ex: executor.ExecContext, market: str, pos: Position, quote: Decimal | None,
+    lot: strategy_lots.Lot,
+) -> Signal | None:
+    """즉시 보호 손절은 언제나 우선한다. 전략상 종가 손절과 만기만 마감 직전에 처리한다."""
+    now = ex.now()
+    today = now.astimezone(MARKET_TZ[market]).date()
+    holiday = ex.holiday_fn or (lambda m, day: not market_hours.has_session(m, day))
+    hit = lot.triggered_day
+    # 마감 직전에 앱을 꺼도 이미 관찰한 이탈을 잃지 않는다. 유효한 종가는 하루 한 번만 읽는다.
+    if lot.qty and lot.entry < today and not hit and lot.checked_day != today.isoformat():
+        read = getattr(ex.ports.get("evaluation"), "strategy_bar", None)
+        if read is not None:
+            try:
+                bar = read(ex.conn, market, now, pos.ticker, holiday)
+                hit = strategy_lots.trigger(ex.conn, lot, today, bar)
+            except Exception as e:  # noqa: BLE001 - 종가를 모르면 해당 판정만 유보한다
+                logger.warning("전략 종가 확인 실패 %s %s: %s", market, pos.ticker, e)
+    if quote is None:
+        return None
+    protect = pos.avg_price * (1 + lot.protection_pct(ex.settings.risk.stop_loss_pct))
+    if quote <= protect:
+        return Signal("stop_loss", quote, {"level": str(protect)})
+    if not lot.qty or lot.entry >= today:
+        return None
+
+    from trader.features.spot.strategy_trade import closing
+
+    if not closing(market, now) or holiday(market, today):
+        return None
+    if hit:
+        reason = f"{hit} 종가 손절선 {lot.stop} 이하"
+    else:
+        if horizon.trading_days_between(lot.entry, today) < lot.hold:
+            return None
+        holidays = executor._holidays_between(holiday, market, lot.entry, today)
+        if rules._trading_days_between(lot.entry, today, holidays) < lot.hold:
+            return None
+        reason = f"{lot.hold}거래일 만기"
+    return Signal("strategy_exit", quote, {"reason": f"{lot.variant} · {reason} · 마감 청산"})
+
+
 def _check_one(
     ctx: MonitorContext,
     account: Any,
@@ -291,14 +335,28 @@ def _check_one(
     quotes: dict[str, Decimal | None],
     pending: list[tuple[Any, Position, list[Signal], dict | None]],
     result: dict[str, Any],
+    leg_qty: int = 0,
 ) -> None:
     """보유 1종목: 시세 → 결정·손절 바닥 → 신호. 손절은 즉시 매도, 그 밖의 신호는 pending 에."""
     ex = ctx.exec
     quote = _cached_quote(ctx, market, pos, quotes)
     if quote is None:
         result.setdefault("unchecked", []).append(f"{account.id} {pos.ticker}")
+    else:
+        result["checked"] += 1
+    lot = strategy_lots.current(
+        ex.conn, account.id, market, pos.ticker,
+        registered_at=getattr(account, "registered_at", None),
+    )
+    if lot is not None:
+        sig = _strategy_signal(ex, market, pos, quote, lot)
+        if sig and quote is not None:
+            result["stop_loss_orders"] += _sell_now(
+                ctx, account, market, pos, quote, sig, today, None, lot=lot, leg_qty=leg_qty
+            )
         return
-    result["checked"] += 1
+    if quote is None:
+        return
     latest = spot_ledger.latest_decision(ex.conn, market, pos.ticker)
     dec_data = _floor_data(ctx, account, market, pos, latest)
     _, profile = horizon.of_decision(ex.settings.risk, dec_data)
@@ -610,6 +668,9 @@ def _sell_now(
     sig: Signal,
     today: date,
     latest: dict | None,
+    *,
+    lot: strategy_lots.Lot | None = None,
+    leg_qty: int = 0,
 ) -> int:
     """손절 즉시 매도. 같은 날 같은 종목의 살아 있는 SELL 이 있으면 다시 내지 않는다.
 
@@ -621,12 +682,23 @@ def _sell_now(
     paused = bool(ex.paused(ex.conn))
     # 실제로 손절 주문을 낼 수 있는 상태인가 — 아니면 KIS 쓰기(미체결 SELL 취소)를 하지 않는다.
     # off·dry-run 에서 취소만 하고 손절은 안 내면 보호 매도만 사라진다(전체 검토 O5)
-    live = not ctx.dry_run and mode != "off"
+    dry_run = ctx.dry_run or ex.dry_run
+    live = not dry_run and mode != "off"
     if live and _blocked_by_open_sell(ctx, account, market, pos.ticker, local_day):
         # 아침 TRIM 지정가 같은 미체결 SELL 이 하루 종일 손절을 막으면 안 된다 → 취소하고 진행.
         # 취소가 안 되면(응답 실패·이미 체결 중) 보수적으로 막힌 채 둔다
         if not _cancel_open_sells(ctx, account, market, pos, local_day, quote):
             return 0
+    max_qty = None
+    if lot is not None:
+        # 위 미체결 동기화 중에 추가 매도가 확인됐을 수 있다. 전량 청산·재진입이면 처리하지 않는다.
+        current = strategy_lots.current(
+            ex.conn, account.id, market, pos.ticker,
+            registered_at=getattr(account, "registered_at", None),
+        )
+        if current is None or current.order_id != lot.order_id:
+            return 0
+        max_qty = {account.id: min(pos.qty - leg_qty, current.qty or pos.qty)}
     if live:
         _cancel_open_buys(ctx, account, market, pos, local_day)
         xledger.expire_pending_buys(
@@ -641,7 +713,7 @@ def _sell_now(
         return 0  # 접수됐지만 원장에 못 적은 손절이 있다 (아래) — 오늘은 다시 내지 않는다
     # 기록만 하는 손절(dry-run·off)의 하루 1회 억제는 **그 상태에서만** — 같은 날 auto 로 바꾸면
     # 실제 손절이 나가야 한다(전체 검토 O15). 키에 실행 상태를 넣는다
-    state = f"{'dry' if ctx.dry_run else 'live'}-{mode}"
+    state = f"{'dry' if dry_run else 'live'}-{mode}"
     recorded = f"sl_recorded:{account.id}:{market}:{pos.ticker}:{local_day.isoformat()}:{state}"
     if control.get_flag(ex.conn, recorded):
         return 0  # dry-run·off 계좌의 손절은 기록만 하므로 하루 1회면 충분하다(매 분 반복 금지)
@@ -658,8 +730,11 @@ def _sell_now(
             market=market,
             price=quote,
             exchange=_exchange(ctx, pos),
-            dry_run=ctx.dry_run,
+            dry_run=dry_run,
             is_stop_loss=True,
+            exec_tag="strategy_exit" if lot is not None else None,
+            max_qty=max_qty,
+            extra_note=sig.detail.get("reason"),
             decision_id=(latest or {}).get("id"),
         )
     except OrderBookkeepingError as e:
@@ -669,10 +744,25 @@ def _sell_now(
         control.set_flag(ex.conn, unrecorded, e.order_no or "-")
         return 0
     r = results[0] if results else {}
-    if r and not r.get("error") and (ctx.dry_run or r.get("mode") == "off"):
+    if r and not r.get("error") and (dry_run or r.get("mode") == "off"):
         control.set_flag(ex.conn, recorded, True)
     order = r.get("order")
     if order and order.get("accepted"):
+        if sig.kind == "strategy_exit":
+            core.notify_quietly(
+                ex.notifier,
+                messages.render(
+                    "전략 청산" + (" · 일시정지 중" if paused else ""),
+                    f"{account.id} · {_label(ctx, market, pos.ticker)}",
+                    [
+                        sig.detail["reason"],
+                        f"{r.get('qty')}주 매도 · 접수번호 {order.get('order_no') or '—'}",
+                    ],
+                ),
+            )
+            if held:
+                control.set_flag(ex.conn, rejects, {})
+            return 1
         core.notify_quietly(
             ex.notifier,
             messages.stop_loss(

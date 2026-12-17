@@ -18,7 +18,7 @@ from datetime import date
 from decimal import Decimal
 from typing import Any
 
-from trader.features.spot import executor, tradability
+from trader.features.spot import executor, strategy_trade, tradability
 from trader.features.spot import ledger as spot_ledger
 from trader.features.spot.schemas import Decision
 from trader.features.spot.settings import RepriceCfg
@@ -110,6 +110,8 @@ def run_once(
             continue
         for row in candidates(ctx.conn, account.id, market, today):
             ticker = row["ticker"]
+            if not strategy_trade.legacy_allowed(ctx, account, market, ticker):
+                continue
             exchange = (exchanges or {}).get(ticker)
             limit = Decimal(str(row["price"]))
             try:

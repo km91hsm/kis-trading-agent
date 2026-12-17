@@ -231,3 +231,14 @@ test("인증 없는 정책 변경은 안내 링크를 제공하고 저장 후에
   await act(async () => choice.click());
   expect(container.querySelector("textarea")).not.toBeNull();
 });
+
+test("자동 하락 차단은 기존 정책으로 한정하고 수동 리스크 OFF는 신규까지 알린다", async () => {
+  const blocked = { stance: "RISK_OFF", entry: "blocked", reason: "신규 매수 중단" };
+  ff = installFakeFetch({ "GET /api/settings/risk-policy": { markets: [
+    market({ effective: blocked, policy: { source: "auto", mode: "AUTO" } }),
+    market({ market: "US", effective: blocked, policy: { source: "manual", mode: "RISK_OFF" } }),
+  ] } });
+  const { container } = render(<RiskPolicySummary />); await flush();
+  expect(container.querySelector('[aria-label="국내 실제 매수 정책"]')?.textContent).toContain("기존 정책 기준");
+  expect(container.querySelector('[aria-label="미국 실제 매수 정책"]')?.textContent).toContain("기존·신규 정책 공통");
+});

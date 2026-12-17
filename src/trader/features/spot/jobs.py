@@ -27,6 +27,7 @@ from trader.features.spot import (
     reconcile,
     reprice,
     resume,
+    strategy_trade,
 )
 from trader.features.spot import ledger as spot_ledger
 from trader.features.spot.messages import reject_notice
@@ -354,7 +355,7 @@ def monitor_body(ctx, job) -> dict:
     try:
         ectx = executor.exec_ctx_from(
             ctx.settings, conn, port, ctx.notifier or NullNotifier(), ctx.now, ctx.state,
-            ports=ctx.ports,
+            ports=ctx.ports, dry_run=bool(ctx.dry_run),
         )
         if ectx.market_client is None:
             return {"skipped": "시세 클라이언트 없음"}
@@ -385,7 +386,10 @@ def monitor_body(ctx, job) -> dict:
             ports=ctx.ports,
             close_table=ml.close_table if (ml := ctx.ports.get("ml")) is not None else None,
         )
-        return {**monitor.monitor_once(mctx, market=market, today=today), **extra}
+        result = monitor.monitor_once(mctx, market=market, today=today)
+        if ranked := strategy_trade.run(ectx, market):
+            extra["strategy"] = ranked
+        return {**result, **extra}
     finally:
         conn.close()
 

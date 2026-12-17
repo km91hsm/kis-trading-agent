@@ -173,7 +173,31 @@ def rank_response(inputs, phase):
                     evidence=["price"],
                 )
             )
-    return {"rows": rows}
+    if phase == "critique":
+        return {"rows": rows, "allocation_critique": "쏠림 재검토"}
+    return {
+        "rows": rows,
+        "allocation": dict(
+            variant="mid-flat-10-pass" if phase == "initial" else "short-half-5-pass",
+            reason="단기 실적 근거",
+            rebuttal="집중 위험 축소",
+        ),
+    }
+
+
+@pytest.mark.parametrize("phase", ["initial", "critique", "final"])
+def test_allocation_required_and_valid(phase):
+    from trader.features.evaluation import policy_ai as ai
+
+    inputs = {"candidates": []}
+    good = rank_response(inputs, phase)
+    assert ai.validate(phase, inputs, good) == []
+    with pytest.raises(ValueError):
+        ai.validate(phase, inputs, {"rows": []})
+    if phase != "critique":
+        good["allocation"]["variant"] = "short-flat-50-force"
+        with pytest.raises(ValueError):
+            ai.validate(phase, inputs, good)
 
 
 def test_ai_payload_rank_validation_and_no_hidden_policy(conn, project):
@@ -225,6 +249,10 @@ def test_ai_once_per_day_and_checkpoint_recovery(conn, settings, project):
 
     def ask(phase, inputs):
         seen.append(phase)
+        if phase in ("critique", "final"):
+            assert inputs["allocation_initial"]["variant"] == "mid-flat-10-pass"
+        if phase == "final":
+            assert inputs["allocation_critique"] == "쏠림 재검토"
         if len(seen) == 2:
             raise ValueError("의도한 중단")
         return rank_response(inputs, phase)
@@ -241,6 +269,9 @@ def test_ai_once_per_day_and_checkpoint_recovery(conn, settings, project):
     data = trial.report(conn, "KR")
     assert len(data["books"]) == 22 and len(data["recent"][0]["final"]) == 10
     assert data["recent"][0]["status"] == "ok"
+    assert data["recent"][0]["allocation"]["variant"] == "short-half-5-pass"
+    assert data["recent"][0]["allocation_initial"]["variant"] == "mid-flat-10-pass"
+    assert data["recent"][0]["allocation_critique"] == "쏠림 재검토"
     assert set(data["recent"][0]["timings"]) == {"initial", "critique", "final"}
     for table in [
         "orders",
@@ -529,7 +560,7 @@ def test_rank_adapters_are_tool_free_and_mark_purpose(conn, settings, monkeypatc
 
     def ask(*a, **kw):
         assert kw["market"] == "US"
-        return ai.Ranking(rows=[])
+        return ai.Ranking(**rank_response({"candidates": []}, "initial"))
 
     monkeypatch.setattr(ai.quick, "ask_json", ask)
 
@@ -544,7 +575,7 @@ def test_rank_adapters_are_tool_free_and_mark_purpose(conn, settings, monkeypatc
     def isolated(_binary, spec, out, _cfg, _prompt, **kw):
         assert kw["chatgpt_only"]
         assert not json.loads(spec.read_text())["additionalProperties"]
-        out.write_text('{"rows":[]}')
+        out.write_text(json.dumps(rank_response({"candidates": []}, "critique")))
         return SimpleNamespace(stdout="")
 
     monkeypatch.setattr(ai.codex, "execute_isolated", isolated)
@@ -556,7 +587,7 @@ def test_rank_adapters_are_tool_free_and_mark_purpose(conn, settings, monkeypatc
             dict(candidates=[], market="US"),
             cancel=None,
             now=lambda: datetime.now(UTC),
-        ) == {"rows": []}
+        ) == rank_response({"candidates": []}, "critique" if phase == "critique" else "initial")
 
 
 def test_stage_latency_from_real_agent_calls(conn):

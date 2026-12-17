@@ -116,6 +116,10 @@ class RegimePort(Protocol):
         """오늘의 시장 판단(없으면 None)."""
         ...
 
+    def manual_mode(self, conn: sqlite3.Connection, market: str, now: datetime) -> str:
+        """국면·시장 판단을 조회하지 않고 수동 매수 중지 여부만 확인한다."""
+        ...
+
     def risk_policy(self, conn: sqlite3.Connection, market: str, now: datetime) -> dict:
         """현물 매수 정책과 실효 한도. AI 판단 원본과 독립적이다."""
         ...
@@ -304,6 +308,20 @@ class MlPort(Protocol):
 
 class EvaluationPort(Protocol):
     """판단 기억·보정·서킷브레이커·RL 사이저 — 구현은 evaluation 기능이 맡는다."""
+
+    def strategy_signal(
+        self, conn: sqlite3.Connection, market: str, now: datetime, variant: str,
+        holiday_fn: Callable[[str, date], bool],
+    ) -> dict | None:
+        """장전에 확정된 오늘의 신호. 누락·실패 시 None."""
+        ...
+
+    def strategy_bar(
+        self, conn: sqlite3.Connection, market: str, now: datetime, ticker: str,
+        holiday_fn: Callable[[str, date], bool],
+    ) -> dict | None:
+        """보유 전략의 손절 확인용 직전 완성 일봉."""
+        ...
 
     def memory_context(
         self,

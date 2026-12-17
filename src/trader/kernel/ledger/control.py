@@ -14,15 +14,16 @@ def get_flag(conn: sqlite3.Connection, key: str, default: Any = None) -> Any:
     return default if row is None else json.loads(row["value"])
 
 
-def set_flag(conn: sqlite3.Connection, key: str, value: Any) -> None:
-    """upsert. 저장된 값과 같으면(JSON 문자열 비교) 쓰지 않아 updated_at 이 바뀌지 않는다."""
-    conn.execute(
+def set_flag(conn: sqlite3.Connection, key: str, value: Any) -> bool:
+    """값이 바뀐 경우에만 쓰고 True를 반환한다. 같은 JSON이면 updated_at도 유지한다."""
+    cur = conn.execute(
         "INSERT INTO control(key, value, updated_at) VALUES (?, ?, ?) "
         "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at "
         "WHERE control.value IS NOT excluded.value",
         (key, json.dumps(value), now_iso()),
     )
     conn.commit()
+    return cur.rowcount == 1
 
 
 def delete_flag(conn: sqlite3.Connection, key: str) -> None:

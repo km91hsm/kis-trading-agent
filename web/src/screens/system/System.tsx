@@ -97,7 +97,7 @@ export function System({ page }: { page: SystemPage }) {
     token: <TokenPanel onChange={() => setTokenKey((x) => x + 1)} />,
     "control-log": <ControlLog />,
     regime: (<>
-      <RiskPolicy />
+      <RiskPolicy showSelections />
       <details className="sys-details"><summary>자동 헤지 설정과 시장 상태 기록</summary>
       <FeatureStatus<RegimeResp> path="/system/regime" keys={["market_views", "control"]} what="국면">
         {(r) => (
@@ -165,9 +165,9 @@ export function System({ page }: { page: SystemPage }) {
   return (
     <div className="screen" data-screen="system" data-page={page}>
       <h1 className="screen-title">설정·운영 · {label}</h1>
-      <p className="system-intro">{({ status: "자동 실행과 연결 상태를 확인하고, 문제가 있으면 원인과 해결 경로를 찾습니다.", jobs: "예약된 자동 작업과 실행 결과를 확인합니다. 수동 실행은 작업별 영향을 확인한 뒤 요청하세요.", features: "시장별 일반 현물 매수 정책과 단타·파생의 실제 적용 상태를 확인하고 설정합니다.", admin: "데이터 수집·연결 키·접속 설정을 관리합니다. 매매 허용 범위는 매매 정책에서 확인하세요." })[page]}</p>
+      <p className="system-intro">{({ status: "자동 실행과 연결 상태를 확인하고, 문제가 있으면 원인과 해결 경로를 찾습니다.", jobs: "예약된 자동 작업과 실행 결과를 확인합니다. 수동 실행은 작업별 영향을 확인한 뒤 요청하세요.", features: "계좌별 현물 매매 정책과 시장별 매수 제한, 단타·파생의 적용 상태를 확인하고 설정합니다.", admin: "데이터 수집·연결 키·접속 설정을 관리합니다. 매매 허용 범위는 매매 정책에서 확인하세요." })[page]}</p>
       <PageTabs screen="system" label="시스템 페이지" />
-      {page === "features" ? <nav className="system-shortcuts" aria-label="매매 정책 구분"><Link to="#regime">현물 매수 정책</Link><Link to="#scalp">단타</Link><Link to="#fo">파생</Link></nav> : null}
+      {page === "features" ? <nav className="system-shortcuts" aria-label="매매 정책 구분"><Link to="#regime">계좌별 현물 정책</Link><Link to="#scalp">단타</Link><Link to="#fo">파생</Link></nav> : null}
       <nav className="system-shortcuts" aria-label="운영 바로가기"><Link to="/">오늘 상태 보기</Link><Link to="/system/features#regime">시장별 매수 정책</Link><Link to="/system/admin#saveticker">연결·수집 점검</Link></nav>
       {sections.map((s) => (
         <section key={s.id} id={s.id} className="screen-section">

@@ -3,6 +3,7 @@ import { Chip } from "../../components/Chip";
 import { Stats } from "../../components/Stats";
 import { Table, type Column } from "../../components/Table";
 import { fmtPct } from "../../lib/format";
+import { strategyName } from "../../lib/spot-strategy";
 
 type Num = number | null;
 type Horizon = "short" | "mid";
@@ -23,14 +24,16 @@ type Pick = Candidate & {
   rank: number; action: "BUY" | "HOLD"; reason: string; risk: string; catalyst: string;
   holding_days: number; target: Num; invalidation: string; response: string; gaps: string[];
 };
+type Allocation = { variant: string; reason: string; rebuttal: string };
 type Day = {
+  allocation?: Allocation | null; allocation_initial?: Allocation | null; allocation_critique?: string | null;
   date: string; status: string; failure: string | null; breadth: Num; missing_history: number; recovered_bars: number;
   initial: Pick[]; final: Pick[]; critique: (Candidate & { objection: string })[];
 };
 type Stage = { stage: string; count: number; p50_s: Num; p95_s: Num; failure_rate: number };
 export type Trial = {
   enabled: boolean; days: number; cost_bp: number; recent: Day[]; stages: Stage[];
-  books: Book[]; controls: Book[]; pairs: Record<Horizon, Pair>;
+  books: Book[]; auto_books?: Book[]; controls: Book[]; pairs: Record<Horizon, Pair>;
 };
 
 const labels = { short: "단기", mid: "중기", legacy: "기존 6안" };
@@ -41,13 +44,13 @@ const stages: Record<string, string> = {
 const action = (p: Pick) => p.action === "BUY" ? "매수" : "관망";
 
 function variant(id: string) {
-  const [, risk, pct, mode] = id.split("-");
+  const [, risk, pct] = id.split("-");
   if (risk === "quant") return "정량 1순위 · " + pct + "%";
   if (!risk) {
     const name = { A: "기존 국면", B: "상대 강도", C: "이틀 회복" }[id[0]];
     return id + " · " + name + (id.endsWith("1") ? " 5%" : " 10%");
   }
-  return [risk === "half" ? "위험 시 절반" : "시장 무관", pct + "%", mode === "pass" ? "관망 허용" : "조건부 편입"].join(" · ");
+  return strategyName(id);
 }
 
 function Books({ rows }: { rows: Book[] }) {
@@ -105,15 +108,13 @@ function Effects({ data, horizon }: { data: Pair; horizon: Horizon }) {
   </>;
 }
 
-function Reasons({ recent, horizon }: { recent: Day[]; horizon: Horizon }) {
-  const [date, setDate] = useState("");
-  const day = recent.find(r => r.date === date) ?? recent[0];
+function AllocationReview({ recent, day, onDate }: { recent: Day[]; day?: Day; onDate(date: string): void }) {
   if (!day) return null;
-  const rows = day.final.filter(r => r.horizon === horizon);
+  const allocation = day.status === "ok" ? day.allocation : null;
   return <div className="trial-reasons">
     <div className="trial-bar">
-      <h3 className="perf-sub">종목별 판단 근거</h3>
-      <select aria-label="판단일" value={day.date} onChange={e => setDate(e.target.value)}>
+      <h3 className="perf-sub">장전 AI 전략 선택</h3>
+      <select aria-label="판단일" value={day.date} onChange={e => onDate(e.target.value)}>
         {recent.map(d => <option key={d.date}>{d.date}</option>)}
       </select>
     </div>
@@ -121,7 +122,23 @@ function Reasons({ recent, horizon }: { recent: Day[]; horizon: Horizon }) {
       {day.recovered_bars > 0 && <> · 일봉 {day.recovered_bars}건 보완</>}
       {day.missing_history > 0 && <> · 이력 부족 {day.missing_history}종목</>}</p>
     {day.status === "error" ? <p role="status">분석 실패 · {day.failure} · AI 편입 제외</p>
-      : day.status === "prices" ? <p>가격만 반영한 날입니다.</p> : !rows.length ? <p>선정된 후보가 없습니다.</p> : null}
+      : day.status === "prices" ? <p>가격만 반영한 날입니다.</p> : null}
+    {allocation ? <>
+      <p><strong>{strategyName(allocation.variant)}</strong></p>
+      <p>선택 근거 · {allocation.reason}</p>
+      {day.allocation_initial && <p>초기 전략 · {strategyName(day.allocation_initial.variant)} · {day.allocation_initial.reason}</p>}
+      {day.allocation_critique && <p>반론 · {day.allocation_critique}</p>}
+      <p>반론 검토 · {allocation.rebuttal}</p>
+    </> : <p>유효한 전략 선택이 없어 AI 자동 정책은 신규 매수를 건너뜁니다.</p>}
+  </div>;
+}
+
+function Reasons({ day, horizon }: { day?: Day; horizon: Horizon }) {
+  if (!day) return null;
+  const rows = day.final.filter(r => r.horizon === horizon);
+  return <div className="trial-reasons">
+    <h3 className="perf-sub">종목별 판단 근거 · {day.date}</h3>
+    {!rows.length && <p>이 기간의 최종 판단이 없습니다.</p>}
     {rows.map(r => {
       const same = (other: Candidate) => other.ticker === r.ticker && other.horizon === horizon;
       const first = day.initial.find(same);
@@ -155,6 +172,8 @@ function Timing({ rows }: { rows: Stage[] }) {
 
 export function PolicyTrial({ data }: { data: Trial }) {
   const [tab, setTab] = useState<Tab>("short");
+  const [date, setDate] = useState("");
+  const day = data.recent.find(r => r.date === date) ?? data.recent[0];
   const books = tab === "legacy" ? data.books.filter(b => /^[ABC]/.test(b.id))
     : [...data.books, ...data.controls].filter(b => b.id.startsWith(tab + "-"));
   return <section aria-label="가상 매매정책" className="policy-trial">
@@ -163,6 +182,15 @@ export function PolicyTrial({ data }: { data: Trial }) {
       <Chip tone={data.enabled ? "ok" : "muted"}>{data.enabled ? "기록 설정 켜짐" : "기록 설정 꺼짐"}</Chip>
       <span className="perf-note">주문 없음 · {data.days}거래일 · 왕복 {data.cost_bp}bp</span>
     </div>
+    {data.days > 0 && <>
+      <AllocationReview recent={data.recent} day={day} onDate={setDate} />
+      {data.auto_books?.length ? <>
+        <h3 className="perf-sub">AI 자동 · 상한별 가상 성과</h3>
+        <p className="perf-note">장전 선택에 종목당 상한과 관망 조건을 각각 적용한 가상 결과입니다. 실제 계좌에서는 선택한 정책과 계좌 위험 한도를 함께 적용합니다.</p>
+        <Books rows={data.auto_books} />
+      </> : null}
+      <h3 className="perf-sub">고정 정책별 가상 성과</h3>
+    </>}
     <div className="segment" role="group" aria-label="정책 비교 기간">
       {(Object.keys(labels) as Tab[]).map(k => <button type="button" className="segment-btn" key={k}
         aria-pressed={tab === k} onClick={() => setTab(k)}>{labels[k]}</button>)}
@@ -173,7 +201,7 @@ export function PolicyTrial({ data }: { data: Trial }) {
       <Books rows={books} />
       {tab !== "legacy" && <>
         <Effects data={data.pairs[tab]} horizon={tab} />
-        <Reasons recent={data.recent} horizon={tab} />
+        <Reasons day={day} horizon={tab} />
       </>}
     </> : <p>{data.enabled ? "첫 거래일 기록을 기다리고 있습니다." : "전진 비교 기록이 없습니다. 설정 파일의 policy_trial.enabled로 기록 여부를 정합니다."}</p>}
     <Timing rows={data.stages} />

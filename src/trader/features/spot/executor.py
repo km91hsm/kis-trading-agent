@@ -22,7 +22,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from trader.features.spot import labels, rules, stance
+from trader.features.spot import labels, rules, stance, strategy_trade
 from trader.features.spot import ledger as spot_ledger
 from trader.features.spot import messages as spot_messages
 from trader.features.spot.excluded import excluded_tickers
@@ -695,12 +695,12 @@ def sector_of_for(ports: Any, market: str) -> Callable[[str], str | None] | None
         return None
 
 
-def _gates(ctx: ExecContext, market: str, today: date) -> _Gates:
+def _gates(ctx: ExecContext, market: str, today: date, *, ranked: bool = False) -> _Gates:
     port = ctx.ports.get("regime")
     excluded = excluded_tickers(ctx.settings, port, market)
     theme_of = _theme_of(ctx, market, today)
     sector_of = sector_of_for(ctx.ports, market)
-    if port is None:
+    if port is None or ranked:
         return _Gates(excluded=excluded, theme_of=theme_of, sector_of=sector_of)
     return _Gates(
         regime=port.state(ctx.conn, market),
@@ -739,6 +739,7 @@ def execute(
     is_park: bool = False,
     exec_tag: str | None = None,
     park_max_weight: float | None = None,
+    ranked_entry: strategy_trade.Entry | None = None,
 ) -> list[dict]:
     """계좌마다 판정·기록·(모드별) 승인 요청/주문. 계좌 하나의 실패가 다른 계좌를 막지 않는다.
 
@@ -766,7 +767,20 @@ def execute(
     )
     # 결정 행이 없는 실행(단타·리밸런스·현금 운용)은 오늘 LLM 결정 행에 묶지 않는다 — 그 결정의
     # 멱등 조건이 이 주문을 막거나 반대로 섞인다
-    if decision_id is None and origin.has_decision_row:
+    if ranked_entry is not None:
+        if (
+            origin.origin != "llm" or resume_round is not None or decision_id is not None
+            or decision.action != "BUY" or decision != ranked_entry.decision
+            or price != ranked_entry.price or market != ranked_entry.market
+            or exchange != ranked_entry.exchange or dry_run != ctx.dry_run
+        ):
+            raise ValueError("전략 진입과 실행 요청 불일치")
+        origin = replace(
+            origin, risk_stage="40_risk_ranked", order_stage=strategy_trade.STAGE,
+            has_decision_row=False, idem="stage",
+        )
+        exec_tag = ranked_entry.token
+    if decision_id is None and origin.has_decision_row and exec_tag != "strategy_exit":
         decision_id = spot_ledger.decision_id(ctx.conn, date, market, decision.ticker)
     port = ctx.ports.get("regime")
     if (
@@ -780,7 +794,7 @@ def execute(
         ev = port.blackout_reason(ctx.conn, decision.ticker, date)
         if ev:
             trade_block = f"{trade_block} · {ev}" if trade_block else ev
-    gates = _gates(ctx, market, date)
+    gates = _gates(ctx, market, date, ranked=ranked_entry is not None)
     if origin.origin == "park" and park_max_weight is not None:
         hedge_weight: float | None = park_max_weight
     elif origin.origin in ("hedge", "park"):
@@ -806,6 +820,13 @@ def execute(
         if market not in account.markets or account.id in skip:
             continue
         try:
+            if ranked_entry is not None:
+                if not ranked_entry.valid(ctx, account):
+                    continue
+            elif origin.origin in strategy_trade.ORDINARY and not strategy_trade.legacy_allowed(
+                ctx, account, market, decision.ticker
+            ):
+                continue
             results.append(
                 _execute_account(
                     ctx,
@@ -826,6 +847,7 @@ def execute(
                     trade_block=trade_block,
                     hedge_weight=hedge_weight,
                     exec_tag=exec_tag,
+                    ranked_entry=ranked_entry,
                     gates=gates,
                     rl=(ev, sizer) if rl_eligible else None,
                     rl_base=rl_base,
@@ -851,6 +873,8 @@ def execute(
         # 체결되면 매도로 돌아선 종목을 사게 된다
         for account in ctx.accounts:
             if market not in account.markets or account.id in skip:
+                continue
+            if not strategy_trade.legacy_allowed(ctx, account, market, decision.ticker):
                 continue
             n, left = cancel_open_buys(
                 ctx,
@@ -983,6 +1007,7 @@ def _execute_account(
     hedge_weight: float | None,
     exec_tag: str | None,
     gates: _Gates,
+    ranked_entry: strategy_trade.Entry | None = None,
     rl: tuple[Any, Any] | None = None,
     rl_base: _RlBase | None = None,
 ) -> dict:
@@ -1051,6 +1076,17 @@ def _execute_account(
         kill = port.killswitch_reason(ctx.conn, account.id) if port is not None else None
 
         def gate(pf: rules.Portfolio) -> rules.RiskVerdict:
+            if ranked_entry is not None:
+                return strategy_trade.check(
+                    ctx, account, ranked_entry, pf, stance=st, trade_block=trade_block,
+                )
+            if ordinary_buy and not strategy_trade.legacy_allowed(
+                ctx, account, market, decision.ticker
+            ):
+                return rules.RiskVerdict(
+                    account_id=account.id, approved=False, adjusted_qty=0,
+                    reasons=["현물 정책 변경"],
+                )
             current = _risk_policy(ctx, market) if ordinary_buy else {"policy": {"mode": "AUTO"}}
             risk_mode = current["policy"]["mode"]
             lim = ctx.settings.risk
@@ -1152,7 +1188,7 @@ def _execute_account(
             )
     if policy.paused and not policy.risk_exit and verdict.approved:
         note = (note + "; " if note else "") + "일시정지 중: 판정만 기록, 주문·승인 요청 없음"
-    if gates.regime != "bull" and not is_hedge:
+    if gates.regime != "bull" and not is_hedge and ranked_entry is None:
         note = (note + "; " if note else "") + f"국면 {gates.regime}"
     if origin.origin == "scalp":
         note = (note + "; " if note else "") + "분 단위 단타(모의 전용)"
@@ -1176,6 +1212,8 @@ def _execute_account(
         "approval_id": None,
     }
     try:
+        if ranked_entry is not None and key is not None:
+            ranked_entry.remember(ctx, key)
         plan = plan_of(
             verdict,
             origin,
@@ -1212,6 +1250,21 @@ def _execute_account(
             deps.idem.release(key)
         return entry
     intent = plan.intents[0]
+    if origin.origin in strategy_trade.ORDINARY:
+        try:
+            valid = (
+                ranked_entry.valid(ctx, account) and ctx.policy(ctx.conn, account)[0] == mode
+                if ranked_entry is not None
+                else strategy_trade.legacy_allowed(ctx, account, market, decision.ticker)
+            )
+        except BaseException:
+            if key is not None:
+                deps.idem.release(key)
+            raise
+        if not valid:
+            if key is not None:
+                deps.idem.release(key)
+            return {**entry, "approved": False, "qty": 0, "reasons": ["전송 전 정책 변경"]}
     if policy.mode == "approve" and not is_stop_loss:
         try:
             entry["approval_id"] = core.request_approval(
@@ -1321,6 +1374,17 @@ def _approval_recheck(ctx: ExecContext) -> Callable[[dict, dict], str | KeepPend
     재검사한다. 수량은 다시 계산하지 않는다."""
 
     def recheck(a: dict, order: dict) -> str | KeepPending | None:
+        if order.get("order_stage") == strategy_trade.STAGE:
+            try:
+                return strategy_trade.recheck(ctx, a, order)
+            except Exception as exc:
+                return KeepPending(f"전략 재검사 실패 {type(exc).__name__}")
+        if order.get("origin") in strategy_trade.ORDINARY:
+            account = _account(ctx, a["account_id"])
+            if not account or not strategy_trade.legacy_allowed(
+                ctx, account, order["market"], order["ticker"]
+            ):
+                return "현물 정책 변경"
         if order.get("side") != "BUY" or order.get("origin") == "hedge":
             return None
         # 승인 지문에 고정된 origin을 우선한다. 같은 날 결정 행은 다른 경로가 덮어쓸 수 있다.

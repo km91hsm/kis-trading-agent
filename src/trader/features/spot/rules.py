@@ -175,6 +175,7 @@ def evaluate(
     hedge_max_weight: float | None = None,
     agent_tilt: int = 0,
     is_scalp: bool = False,
+    ranked: bool = False,
     change_pct: float | None = None,
     killswitch: str | None = None,
     trade_block: str | None = None,
@@ -198,13 +199,15 @@ def evaluate(
         )
 
     tilt = 0 if is_hedge or is_stop_loss or is_scalp else int(agent_tilt)
-    lim = limits_for_regime(regime, limits_for(stance, limits), tilt)
+    lim = limits_for(stance, limits)
+    if not ranked:
+        lim = limits_for_regime(regime, lim, tilt)
     if is_hedge and hedge_max_weight is not None:
         lim = lim.model_copy(update={"max_position_pct": hedge_max_weight})
     side = "BUY" if decision.action in ("BUY", "ADD") else "SELL"
     reasons: list[str] = []
     rejected: list[str] = []
-    if side == "BUY" and not is_hedge and (regime != "bull" or tilt != 0):
+    if side == "BUY" and not is_hedge and not ranked and (regime != "bull" or tilt != 0):
         who = {1: "전략가 RISK_ON", -1: "전략가 RISK_OFF"}.get(tilt, "")
         base = f"국면 {regime}" + (f" + {who}" if who else "")
         reasons.append(
@@ -270,7 +273,7 @@ def evaluate(
             rejected.append(
                 f"손절선 {decision.stop_loss} 이 현재가 {price} 이상 (모니터가 즉시 손절 매도함)"
             )
-        if decision.confidence < LOW_CONFIDENCE:
+        if not ranked and decision.confidence < LOW_CONFIDENCE:
             qty //= 2
             reasons.append(f"confidence {decision.confidence:.2f} < {LOW_CONFIDENCE} 로 수량 절반")
         # 1회 손실 한도(검토 L9): 손절까지의 손실 = qty × (주문가 − 손절가) ≤ NAV × r. 손절 거리가
@@ -316,7 +319,10 @@ def evaluate(
             rejected.append(f"킬스위치(신규 매수 중단): {killswitch}")
         if trade_block:
             rejected.append(f"매매 제한 종목: {trade_block}")
-        if not is_scalp and not is_stop_loss and regime not in ("bull", "neutral", "bear"):
+        if ranked:
+            if ticker in portfolio.exposure():
+                rejected.append("신규 전략은 보유·매수 대기 종목에 추가 매수하지 않음")
+        elif not is_scalp and not is_stop_loss and regime not in ("bull", "neutral", "bear"):
             rejected.append("국면 확인 불가 — 일반 현물 매수 보류")
         elif regime == "bear" and tilt <= 0:
             rejected.append("하락 국면(bear): 신규 매수·추가 매수 금지")
@@ -381,6 +387,14 @@ def evaluate(
             # 왕복비용을 넘어야 한다(익절가를 비우면 비용 검사를 건너뛰던 구멍을 막는다)
             if decision.take_profit is None or decision.stop_loss is None:
                 rejected.append("매수·추가 매수에는 손절가와 익절가가 모두 필요")
+            elif ranked:
+                # 확률을 추정하지 않고 왕복비용을 뺀 상승 여지와 손절 손실을 비교한다.
+                px = order_price if order_price is not None else price
+                fee = px * Decimal(costs.round_trip_bp(market)) / 10000
+                upside = Decimal(str(decision.take_profit)) - px - fee
+                downside = px - Decimal(str(decision.stop_loss)) + fee
+                if upside < downside:
+                    rejected.append("비용 차감 후 목표 이익이 손절 손실보다 작음")
             else:
                 # 진입가는 실제 주문가(지정가) — 수량·1회 손실 한도와 같은 기준(PR #31 리뷰)
                 ev = costs.expected_value(

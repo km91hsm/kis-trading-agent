@@ -40,6 +40,10 @@ class RegimePortImpl:
         """오늘 제출된 시장 판단(없거나 다른 날짜 것이면 None)."""
         return market_view.load_view(conn, market, today)
 
+    def manual_mode(self, conn: sqlite3.Connection, market: str, now: datetime) -> str:
+        """국면·시장 판단을 조회하지 않고 수동 매수 중지 여부만 확인한다."""
+        return policy.load(conn, market, now)["mode"]
+
     def risk_policy(self, conn: sqlite3.Connection, market: str, now: datetime) -> dict:
         """현물에만 적용하는 독립 정책. 원본 AI 판단은 변경하지 않는다."""
         return policy.context(conn, market, now, self._settings)

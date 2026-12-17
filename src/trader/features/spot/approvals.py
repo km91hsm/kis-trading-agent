@@ -16,7 +16,7 @@ from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 
-from trader.features.spot import executor
+from trader.features.spot import executor, strategy_trade
 from trader.features.spot.positions_view import CURRENCY
 from trader.kernel.execution import ledger as xledger
 from trader.kernel.ledger import control, names
@@ -51,7 +51,17 @@ def summary_of(conn: sqlite3.Connection, approval: dict) -> str:
     """결정 `data` 의 요약(없으면 근거) 문단을 4줄·280자 이내로. 결정이 없으면 "근거 없음"."""
     did = approval.get("decision_id")
     if not did:
-        return NO_REASON
+        order = approval.get("order") or {}
+        if order.get("order_stage") != strategy_trade.STAGE:
+            return NO_REASON
+        row = conn.execute(
+            "SELECT s.rationale FROM exec_locks k JOIN spot_strategy_lots s "
+            "ON (k.key=s.key OR k.order_id=s.order_id) "
+            "WHERE k.key=? AND k.approval_id=? AND s.account_id=? AND s.market=? AND s.ticker=?",
+            (order.get("exec_key"), approval.get("id"), approval.get("account_id"),
+             order.get("market"), order.get("ticker")),
+        ).fetchone()
+        return _summary((row[0] if row else None) or "")
     try:
         dec = xledger.get_decision(conn, int(did), hydrate=True)
     except (ValueError, TypeError) as e:  # 깨진 data_json — 목록 전체를 막지 않는다
@@ -59,6 +69,10 @@ def summary_of(conn: sqlite3.Connection, approval: dict) -> str:
         return NO_REASON
     data = (dec or {}).get("data") or {}
     text = str(data.get("summary") or data.get("rationale") or "").strip()
+    return _summary(text)
+
+
+def _summary(text: str) -> str:
     lines = [x.strip() for x in text.splitlines() if x.strip()][:SUMMARY_LINES]
     out = "\n".join(lines)
     if len(out) > SUMMARY_MAX:

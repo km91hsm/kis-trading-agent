@@ -16,6 +16,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from trader.features.spot import ledger as spot_ledger
+from trader.features.spot import strategy_lots
 from trader.features.spot.excluded import excluded_tickers
 from trader.features.spot.executor import sector_of_for
 from trader.features.spot.stops import effective_stop
@@ -82,8 +83,18 @@ def stop_of(
     avg_price: Any,
     decision: dict | None,
     stop_loss_pct: float,
+    lot: strategy_lots.Lot | None = None,
 ) -> dict | None:
     """실제 적용 손절선 `{level, source}` — 모니터와 같은 계산. 근거가 없으면 None."""
+    if lot is not None:
+        pct = lot.protection_pct(stop_loss_pct)
+        if lot.stop is not None:
+            source = "종가 손절 청산 대기" if lot.triggered_day else "전략 종가"
+            return {"level": str(lot.stop), "source": f"{source} · 즉시 {pct_label(pct)}"}
+        avg = _dec(avg_price)
+        if avg is None or avg <= 0:
+            return None
+        return {"level": str(avg * (1 + pct)), "source": f"체결 확인 중 · 즉시 {pct_label(pct)}"}
     since = xledger.held_since(conn, account_id, [ticker]).get(ticker)
     floor = (
         spot_ledger.max_stop_since(conn, market, ticker, None, since_date=since)
@@ -132,8 +143,12 @@ def account_rows(
     out = []
     for p in snap["positions"]:
         ticker = p["ticker"]
-        latest = xledger.latest_decision(conn, market, ticker)
+        lot = strategy_lots.current(
+            conn, account.id, market, ticker, registered_at=getattr(account, "registered_at", None)
+        )
+        latest = None if lot else xledger.latest_decision(conn, market, ticker)
         plan = plan_of(latest, p.get("current_price"))
+        days = lot.hold if lot else (plan or {}).get("horizon_days")
         ev = _dec(p.get("eval_amount")) or Decimal(0)
         weight = float(ev / nav) if nav > 0 else None
         tgt = (plan or {}).get("target_weight")
@@ -150,11 +165,11 @@ def account_rows(
             "currency": CURRENCY.get(market, "KRW"),
             "stop": None if ticker in excluded else stop_of(
                 conn, market, account.id, ticker, avg_price=p.get("avg_price"),
-                decision=latest, stop_loss_pct=stop_pct,
+                decision=latest, stop_loss_pct=stop_pct, lot=lot,
             ),
             "target": target_of(latest),
-            "horizon": plan["horizon"] if plan else None,
-            "horizon_days": plan["horizon_days"] if plan else None,
+            "horizon": horizon.name_of(days) if days else None,
+            "horizon_days": days,
             "plan": plan, "weight": weight, "drift_pp": drift,
             "current_price": p.get("current_price"), "eval_amount": p.get("eval_amount"),
             "snapshot_date": snap["date"], "at": seen.get(ticker),
@@ -242,7 +257,10 @@ def _env_block(
                 "ticker": p["ticker"], "qty": 0, "cost": Decimal(0), "eval": Decimal(0),
                 "current_price": p["current_price"], "accounts": [], "lots": [],
             })  # fmt: skip
-            g["lots"].append((a.id, p["avg_price"]))
+            lot = strategy_lots.current(
+                conn, a.id, market, p["ticker"], registered_at=getattr(a, "registered_at", None)
+            )
+            g["lots"].append((a.id, p["avg_price"], lot))
             g["qty"] += qty
             g["cost"] += avg * qty
             g["eval"] += ev
@@ -253,13 +271,17 @@ def _env_block(
     for g in sorted(merged.values(), key=lambda g: -g["eval"]):
         avg = g["cost"] / g["qty"] if g["qty"] else Decimal(0)
         pnl = g["eval"] - g["cost"]
-        latest = xledger.latest_decision(conn, market, g["ticker"])
+        # 서로 다른 전략의 합산 행에는 공통 근거가 없는 LLM 목표·계획을 표시하지 않는다.
+        holds = {lot.hold if lot else None for _, _, lot in g["lots"]}
+        decision = xledger.latest_decision(conn, market, g["ticker"])
+        latest = decision if holds == {None} else None
         plan = plan_of(latest, g["current_price"])
+        days = (plan or {}).get("horizon_days") or (next(iter(holds)) if len(holds) == 1 else None)
         # 계좌마다 보유 시작일·평단이 달라 손절선이 다를 수 있다 — 가장 낮은(가장 늦게 걸리는) 것
         stops = [] if g["ticker"] in excluded else [
-            st for acct_id, lot_avg in g["lots"]
+            st for acct_id, lot_avg, lot in g["lots"]
             if (st := stop_of(conn, market, acct_id, g["ticker"], avg_price=lot_avg,
-                              decision=latest, stop_loss_pct=stop_loss_pct)) is not None
+                              decision=decision, stop_loss_pct=stop_loss_pct, lot=lot)) is not None
         ]  # fmt: skip
         positions.append({
             "ticker": g["ticker"], "market": market,
@@ -271,8 +293,8 @@ def _env_block(
             "plan": plan,
             "stop": min(stops, key=lambda st: Decimal(st["level"])) if stops else None,
             "target": target_of(latest),
-            "horizon_days": plan["horizon_days"] if plan else None,
-            "horizon": plan["horizon"] if plan else None,
+            "horizon_days": days,
+            "horizon": horizon.name_of(days) if days else None,
         })  # fmt: skip
     unmapped = [
         p["ticker"] for p in positions

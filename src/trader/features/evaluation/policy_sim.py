@@ -34,9 +34,39 @@ BOOKS = [
     Strategy(f"{h}-{risk}-{pct}-{mode}", h, pct, risk == "half", mode)
     for h, risk, pct, mode in product(HORIZONS, ("flat", "half"), (5, 10), ("pass", "force"))
 ]
+AUTO_BOOKS = [
+    Strategy(f"auto-{pct}-{mode}", "auto", pct, mode=mode)
+    for pct, mode in product((5, 10), ("pass", "force"))
+]
+VARIANTS = {s.name: s for s in BOOKS if s.mode in {"pass", "force"}}
+CHOICES = VARIANTS | {s.name: s for s in AUTO_BOOKS}
 CONTROLS = [
     Strategy(f"{h}-quant-{pct}", h, pct, mode="quant") for h, pct in product(HORIZONS, (5, 10))
 ]
+
+
+def strategy_for(choice: Strategy, allocation: dict | None) -> Strategy | None:
+    """자동 선택만 AI의 기간·위험 방식을 따르고, 비중과 조건부 편입은 양쪽 한도를 지킨다."""
+    if choice.horizon != "auto":
+        return choice
+    name = allocation.get("variant") if isinstance(allocation, dict) else None
+    ai = VARIANTS.get(name) if isinstance(name, str) else None
+    if not ai:
+        return None
+    risk = "half" if ai.half else "flat"
+    pct = min(choice.pct, ai.pct)
+    mode = "force" if choice.mode == ai.mode == "force" else "pass"
+    return VARIANTS[f"{ai.horizon}-{risk}-{pct}-{mode}"]
+
+
+def entry_weight(s: Strategy, breadth: float | None) -> Decimal:
+    """시장 폭이 필요한 축소형은 관측값이 없으면 신규 편입하지 않는다."""
+    cap = D(s.pct) / 100
+    if not s.half:
+        return cap
+    if type(breadth) not in (int, float) or not 0 <= breadth <= 1:
+        return ZERO
+    return cap / 2 if breadth >= 0.70 else cap
 
 
 def _rank(day, horizon, phase="final"):
@@ -87,7 +117,6 @@ def _book(days, s, market, multiplier, *, stop_pct, trade_risk, loss_stop, drawd
     initial = D(100_000_000 if market == "KR" else 100_000)
     cash = peak = prev = initial
     fee = D(round_trip_bp(market) * multiplier) / 20000
-    cap = D(s.pct) / 100
     mdd = ZERO
     lots: dict[str, Lot] = {}
     returns, fractions, fills = [], [], []
@@ -135,15 +164,12 @@ def _book(days, s, market, multiplier, *, stop_pct, trade_risk, loss_stop, drawd
         nav = cash + exposure
         if drawdown > 0 and nav <= initial * (1 - drawdown):
             killed = True
-        if i and not killed and nav > prev * (1 + loss_stop):
-            signal = days[i - 1]
-            size = cap
-            if s.half:
-                if signal.get("breadth") is None:
-                    size = ZERO
-                elif signal["breadth"] >= 0.70:
-                    size /= 2
-            for ticker in _picks(s, signal, recovering):
+        signal = days[i - 1] if i else None
+        active = strategy_for(s, signal.get("allocation")) if signal else None
+        if active and not killed and nav > prev * (1 + loss_stop):
+            cap = D(active.pct) / 100
+            size = entry_weight(active, signal.get("breadth"))
+            for ticker in _picks(active, signal, recovering):
                 if len(lots) >= 2:
                     break
                 if ticker in lots or ticker in halted_today:
@@ -172,7 +198,7 @@ def _book(days, s, market, multiplier, *, stop_pct, trade_risk, loss_stop, drawd
                 cash -= paid
                 exposure += price * qty
                 lots[ticker] = Lot(
-                    D(qty), paid, price - distance, price, i + HORIZONS[s.horizon], i
+                    D(qty), paid, price - distance, price, i + HORIZONS[active.horizon], i
                 )
                 fills.append(
                     {
@@ -309,12 +335,15 @@ def compare(days, market, *, risk=None, quant_only=False):
         drawdown=D(str(getattr(risk, "killswitch_drawdown_pct", 0.15))),
         chase=getattr(risk, "chase_limit_pct", 0.1),
     )
-    books, controls, outcomes = [], [], {}
-    for s in ([] if quant_only else BOOKS) + CONTROLS:
+    books, auto_books, controls, outcomes = [], [], [], {}
+    for s in ([] if quant_only else BOOKS + AUTO_BOOKS) + CONTROLS:
         r = _book(days, s, market, 1, **limits)
         outcomes[s.name] = r.pop("realized")
         r["double_cost_return"] = _book(days, s, market, 2, **limits)["return_pct"]
-        (controls if s.mode == "quant" else books).append(r)
+        if s.horizon == "auto":
+            auto_books.append(r)
+        else:
+            (controls if s.mode == "quant" else books).append(r)
     pairs = {}
     if not quant_only:
         for h in HORIZONS:
@@ -334,6 +363,7 @@ def compare(days, market, *, risk=None, quant_only=False):
                 pairs[h]["market"][suffix] = stats
     return {
         "books": books,
+        "auto_books": auto_books,
         "controls": controls,
         "pairs": pairs,
         "days": len(days),

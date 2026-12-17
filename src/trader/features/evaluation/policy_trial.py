@@ -24,6 +24,11 @@ from trader.kernel.session import agents, codex, run_store, runner
 
 VERSION = "v1"
 PHASES = ("initial", "critique", "final")
+ALLOCATION = {
+    "initial": "allocation_initial",
+    "critique": "allocation_critique",
+    "final": "allocation",
+}
 
 
 def _json(obj):
@@ -242,6 +247,7 @@ def _publish(conn, market, risk, stamp, v):
     ):
         frame, stages = json.loads(raw), json.loads(recorded)
         if status == "ok":
+            frame["allocation"] = stages.get("allocation")
             for phase in ("initial", "final"):
                 frame[phase] = stages.get(phase, [])
         days.append(frame)
@@ -254,11 +260,12 @@ def _publish(conn, market, risk, stamp, v):
                 "missing_history": len(frame.get("missing_history", [])),
                 "timings": stages.get("timings", {}),
                 "failure": stages.get("failure"),
+                **{k: stages.get(k) for k in ALLOCATION.values()},
                 **{phase: stages.get(phase, []) for phase in PHASES},
             }
         )
     result = compare(days, market, risk=risk)
-    for b in result["books"] + result["controls"]:
+    for b in result["books"] + result["controls"] + result.get("auto_books", []):
         b["fills"] = b["fills"][-20:]
     result.update(recent=recent[:-6:-1], version=v, updated_at=stamp)
     encoded = _json(result)
@@ -361,18 +368,26 @@ def record(conn, settings, market, frame, df, *, state, now, ask):
     for phase in PHASES:
         if not payload["candidates"] or phase in stages:
             continue
-        inputs = {**payload, "phase": phase, **{p: stages[p] for p in PHASES if p in stages}}
+        inputs = {
+            **payload,
+            "phase": phase,
+            **{p: stages[p] for p in (*PHASES, *ALLOCATION.values()) if p in stages},
+        }
         then = time.monotonic()
         try:
             if not _preopen(market, now()):
                 raise TimeoutError("장 시작")
-            answer = policy_ai.validate(phase, inputs, ask(phase, inputs))
+            raw = ask(phase, inputs)
+            answer = policy_ai.validate(phase, inputs, raw)
             if (
                 not _preopen(market, now())
                 or now().astimezone(MARKET_TZ[market]).date()
                 != start.astimezone(MARKET_TZ[market]).date()
             ):
                 raise TimeoutError("장 시작")
+            stages[ALLOCATION[phase]] = raw[
+                "allocation_critique" if phase == "critique" else "allocation"
+            ]
             stages[phase] = answer
         except Exception as exc:
             stages["failure"] = phase + " / " + type(exc).__name__

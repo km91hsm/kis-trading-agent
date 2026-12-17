@@ -32,6 +32,7 @@ FEATURE = Feature(
     cli=spot_app,
     tools=TOOLS,
     origins=ORIGINS,
+    control_namespaces=("spot_strategy", "spot_strategy_run"),
     agents=AGENTS,
     session_kinds=(ANALYZE, RESUME),
     telegram_commands=TELEGRAM_COMMANDS,

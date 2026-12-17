@@ -23,7 +23,7 @@ from contextlib import closing
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from trader.features.spot import (
     approvals,
@@ -31,6 +31,7 @@ from trader.features.spot import (
     input_evidence,
     positions_view,
     risk_view,
+    strategy,
 )
 from trader.features.spot.excluded import excluded_tickers
 from trader.features.spot.executor import sector_of_for
@@ -38,7 +39,7 @@ from trader.kernel.daemon import queue as jobq
 from trader.kernel.daemon.catalog import with_kernel
 from trader.kernel.registry.types import ResourcePart, SseKey
 from trader.kernel.session.run_store import run_date_for
-from trader.kernel.web.auth import actor_of, require_same_origin, require_token
+from trader.kernel.web.auth import actor_of, require_confirm, require_same_origin, require_token
 from trader.kernel.web.routers import jobs as jobs_router
 
 WRITE = [Depends(require_token), Depends(require_same_origin)]
@@ -47,6 +48,7 @@ logger = logging.getLogger("trader.spot")
 approvals_router = APIRouter(tags=["approvals"])
 positions_router = APIRouter(tags=["positions"])
 decisions_router = APIRouter(tags=["decisions"])
+strategy_router = APIRouter(prefix="/settings", tags=["settings"])
 
 
 class DecideBody(BaseModel):
@@ -59,6 +61,70 @@ class DecideBody(BaseModel):
 def _accounts(deps: Any) -> list:
     port = (deps.ports or {}).get("accounts")
     return list(port.accounts()) if port is not None else []
+
+
+class StrategyBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    strategy: str
+    expected_revision: str
+    reason: str = Field(min_length=1, max_length=500)
+    allow_force: StrictBool = False
+    confirm: str | None = None
+
+
+def _strategy_targets(deps: Any):
+    for account in _accounts(deps):
+        if getattr(account, "asset", "stock") == "stock":
+            for market in deps.settings.markets:
+                if market in account.markets:
+                    yield account, market
+
+
+@strategy_router.get("/spot-strategy")
+def spot_strategies(request: Request) -> dict:
+    deps = request.app.state.deps
+    port = (deps.ports or {}).get("accounts")
+    rows = []
+    now = deps.now()
+    with closing(deps.conn_factory()) as conn:
+        conn.execute("BEGIN")
+        paused = port.paused(conn) if hasattr(port, "paused") else None
+        for account, market in _strategy_targets(deps):
+            selected = strategy.load(conn, account.id, market, account=account)
+            rows.append({
+                "account_id": account.id, "market": market, "env": account.env,
+                "mode": port.policy(conn, account)[0] if hasattr(port, "policy") else None,
+                "blocker": strategy.blocker(conn, account.id, market, now),
+                **{k: selected[k] for k in ("strategy", "revision", "changed_at", "reason")},
+            })
+    return {"trial_enabled": deps.settings.policy_trial.enabled, "paused": paused,
+            "selections": rows}
+
+
+@strategy_router.patch("/spot-strategy/{account_id}/{market}", dependencies=WRITE)
+def set_spot_strategy(request: Request, account_id: str, market: str, body: StrategyBody) -> dict:
+    deps = request.app.state.deps
+    account = next((a for a, m in _strategy_targets(deps)
+                    if a.id == account_id and m == market), None)
+    if account is None:
+        raise HTTPException(status_code=404, detail="운영 중인 현물 계좌와 시장을 확인하세요.")
+    require_confirm({"confirm": body.confirm}, account_id, account.env)
+    if body.strategy != "legacy" and not deps.settings.policy_trial.enabled:
+        raise HTTPException(
+            status_code=409, detail="가상 평가가 꺼져 있어 신규 정책을 선택할 수 없습니다."
+        )
+    with closing(deps.conn_factory()) as conn:
+        try:
+            return strategy.save(
+                conn, account_id, market, body.strategy, expected_revision=body.expected_revision,
+                reason=body.reason, actor=actor_of(request), now=deps.now(),
+                allow_force=body.allow_force, account=account,
+            )
+        except strategy.Conflict as e:
+            raise HTTPException(status_code=409, detail=str(e)) from e
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
 
 
 @approvals_router.get("/approvals")
@@ -268,7 +334,7 @@ def risk_checks(
         return decisions_view.risk_checks(conn, days, account_id or None)
 
 
-ROUTERS = (approvals_router, positions_router, decisions_router)
+ROUTERS = (approvals_router, positions_router, decisions_router, strategy_router)
 RESOURCES = (
     ResourcePart("/accounts/{account_id}/positions", positions_view.spot_rows),
     ResourcePart("/decisions", decisions_view.decision_rows),

@@ -5,6 +5,7 @@ import { now as serverNow } from "../../lib/clock";
 import { fmtPct } from "../../lib/format";
 import { useResource, type Resource } from "../../lib/hooks";
 import { entryName, marketName, policyLimits, policyNames, policyTime, stanceName, type PolicyMode, type RiskMarket, type RiskPolicyResponse } from "./risk-policy";
+import { SpotStrategy } from "./SpotStrategy";
 import "./risk-policy.css";
 
 /** SSE 지문을 바꾸지 않는 시간 만료도 서버 보정 시각에 맞춰 다시 확인한다. */
@@ -56,7 +57,7 @@ function ActualPolicy({ item }: { item: RiskMarket }) {
   const label = marketName(item.market);
   const limits = ["standard", "limited"].includes(item.effective.entry) ? policyLimits(item.effective) : null;
   return <div className="risk-policy-actual" aria-label={`${label} 실제 매수 정책`} data-entry={item.effective.entry}>
-    <span className="risk-policy-eyebrow">실제 적용되는 일반 현물 매수 정책</span>
+    <span className="risk-policy-eyebrow">{item.policy.mode === "RISK_OFF" ? "기존·신규 정책 공통 · 수동 리스크 OFF" : "기존 정책 기준 · 일반 현물 매수"}</span>
     <strong className="risk-policy-entry">{entryName(item.effective.entry)}</strong>
     <p>{item.effective.reason || "적용 사유를 확인할 수 없습니다."}</p>
     {limits && <p className="risk-policy-limits">{limits}</p>}
@@ -67,7 +68,7 @@ function ActualPolicy({ item }: { item: RiskMarket }) {
 export function RiskPolicySummary({ historical = false, compact = false }: { historical?: boolean; compact?: boolean }) {
   const resource = useRiskPolicy();
   return <section className={`risk-policy-summary${compact ? " risk-policy-summary-compact" : ""}`} aria-label="현재 매수 정책">
-    <div className="risk-policy-heading"><div><h2>현재 매수 정책</h2><p>{historical ? "과거 조회 날짜와 관계없이 지금 적용되는 정책입니다." : "시장의 판단과 실제 신규 매수 범위를 확인하세요."}</p></div><a href="/system/features#regime">정책 상세·변경 →</a></div>
+    <div className="risk-policy-heading"><div><h2>현재 매수 정책</h2><p>{historical ? "과거 조회 날짜와 관계없이 지금 적용되는 정책입니다." : "자동 국면 제한은 기존 정책에만 적용하며 수동 리스크 OFF는 기존·신규 정책의 일반 현물 매수를 막습니다."}</p></div><a href="/system/features#regime">정책 상세·변경 →</a></div>
     <PolicyUnavailable resource={resource} />
     {!resource.error && resource.data?.markets?.length ? <div className="risk-policy-summary-grid">{resource.data.markets.map((item) => <article className="risk-policy-summary-card" key={item.market}>
       <h3>{marketName(item.market)} <span>{item.market}</span></h3>
@@ -78,8 +79,8 @@ export function RiskPolicySummary({ historical = false, compact = false }: { his
 }
 
 const MODES: { mode: PolicyMode; label: string; help: string }[] = [
-  { mode: "AUTO", label: "자동 — 시장 판단 따르기", help: "정량 국면과 AI 판단에 따른 기본 정책" },
-  { mode: "RISK_OFF", label: "리스크 OFF — 신규 매수 차단", help: "일반 현물 신규·추가 매수 중단" },
+  { mode: "AUTO", label: "자동 — 시장 판단 따르기", help: "기존 정책은 정량 국면과 시장 AI 판단을 적용합니다." },
+  { mode: "RISK_OFF", label: "리스크 OFF — 신규 매수 차단", help: "기존·신규 정책의 일반 현물 신규·추가 매수 중단" },
   { mode: "RISK_ON", label: "리스크 ON — 제한적 매수", help: "종목당 10%·최대 2종목, 기존 한도가 더 작으면 그 한도 적용" },
 ];
 
@@ -140,10 +141,12 @@ function MarketEvidence({ item }: { item: RiskMarket }) {
   </div>;
 }
 
-export function RiskPolicy() {
+export function RiskPolicy({ showSelections = false }: { showSelections?: boolean }) {
   const resource = useRiskPolicy();
   return <div className="risk-policy-detail">
-    <p className="risk-policy-intro">시장의 원본 판단을 확인하고, 일반 현물 신규·추가 매수 범위를 시장별로 정합니다. 리스크 ON은 종목당 10%·최대 2종목 이내이며 기존 한도가 더 작으면 그 한도를 적용합니다. 리스크 OFF는 일반 현물 신규·추가 매수를 차단합니다. 위험 청산·인버스 헤지·현금 운용은 기존 정책을 따르고 단타·파생은 별도 설정으로 제어합니다.</p>
+    {showSelections && <SpotStrategy markets={resource.error ? undefined : resource.data?.markets} />}
+    <h3>시장별 매수 제한</h3>
+    <p className="risk-policy-intro">자동 국면과 시장 AI 판단에 따른 제한은 기존 정책에만 적용됩니다. 기존 정책에서 리스크 ON은 종목당 10%·최대 2종목 이내이며 기존 한도가 더 작으면 그 한도를 적용합니다. 수동 리스크 OFF는 기존·신규 정책 모두의 일반 현물 신규·추가 매수를 차단합니다. 위험 청산·인버스 헤지·현금 운용은 기존 정책을 따르고 단타·파생은 별도 설정으로 제어합니다.</p>
     <PolicyUnavailable resource={resource} />
     {!resource.error && resource.data?.markets?.map((item) => <article className="risk-policy-market" key={item.market}>
       <header className="risk-policy-market-heading"><h3>{marketName(item.market)} 시장 <span>{item.market}</span></h3><span className="risk-policy-source">{item.policy.source === "manual" ? "수동 운영 정책" : "자동 정책"} · {policyNames[item.policy.mode]}</span></header>

@@ -1,5 +1,7 @@
 // 「시스템」 화면 순수 함수 — 응답 타입과 표·한 줄 변환. 레벨 기준(70/90)은 셸과 같은 `usageLevel` 을 쓴다.
 import type { Tone } from "../../components/Badge";
+import { strategyName } from "../../lib/spot-strategy";
+import { marketName } from "./risk-policy";
 import { GLOSSARY } from "../../lib/glossary";
 import { now as clockNow } from "../../lib/clock";
 import { fmtPct, fmtTime, fmtWhen } from "../../lib/format";
@@ -261,6 +263,15 @@ export type ControlRow = { id: number; at: string; channel: string; actor: strin
 /** 조작 이력 표 행 — 값은 문자열 그대로, 그 밖은 JSON, null 은 —. */
 export function controlRows(log: ControlEntry[]): ControlRow[] {
   return log.map((e) => {
+    if (e.key.startsWith("spot_strategy:")) {
+      const [, market, ...account] = e.key.split(":");
+      const describe = (value: unknown) => {
+        const row = value as { strategy?: string; reason?: string } | null;
+        return [strategyName(row?.strategy ?? "legacy"), row?.reason].filter(Boolean).join(" · ");
+      };
+      return { ...e, actor: e.actor ?? DASH, key: `${account.join(":")} ${marketName(market)} 현물 정책`,
+        old: describe(e.old), new: describe(e.new) };
+    }
     const policy = e.key.startsWith("risk_policy:");
     const describe = (v: unknown) => {
       if (!policy) return val(v);

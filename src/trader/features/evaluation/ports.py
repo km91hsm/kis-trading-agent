@@ -5,12 +5,13 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+from collections.abc import Callable
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from trader.features.evaluation import calibration
+from trader.features.evaluation import calibration, policy_signal_view
 from trader.features.evaluation.memory import store
 from trader.features.evaluation.memory import vector as vec
 from trader.features.evaluation.rl import shadow as rl_shadow
@@ -50,6 +51,40 @@ class EvaluationPortImpl:
         self._settings = settings
         self._registry = registry
         self._ports = ports if ports is not None else {}  # 생성 뒤에 채워지므로 지연 해석
+
+    def strategy_signal(
+        self,
+        conn: sqlite3.Connection,
+        market: str,
+        now: datetime,
+        variant: str,
+        holiday_fn: Callable[[str, date], bool],
+    ) -> dict | None:
+        """시장별 장전 신호만 조회한다. 판단을 새로 만들거나 원장을 쓰지 않는다."""
+        try:
+            return policy_signal_view.strategy_signal(
+                conn, self._settings, market, now, variant, holiday_fn
+            )
+        except Exception as exc:
+            logger.warning("장전 정책 신호 확인 실패 %s: %s", market, type(exc).__name__)
+            return None
+
+    def strategy_bar(
+        self,
+        conn: sqlite3.Connection,
+        market: str,
+        now: datetime,
+        ticker: str,
+        holiday_fn: Callable[[str, date], bool],
+    ) -> dict | None:
+        """보유 판단용 직전 거래일 종가를 조회한다."""
+        try:
+            return policy_signal_view.strategy_bar(
+                conn, self._settings, market, now, ticker, holiday_fn
+            )
+        except Exception as exc:
+            logger.warning("장전 정책 종가 확인 실패 %s: %s", market, type(exc).__name__)
+            return None
 
     def _latest_row(self, ticker: str, market: str, asof: date | None) -> dict | None:
         ml = self._ports.get("ml")
