@@ -22,6 +22,7 @@ import { NewsFulltext } from "./NewsFulltext";
 import { NEWS_SOURCES, newsRows, sourceLabel, USED_CHIP, type Names, type NewsLabels, type NewsRefs, type NewsResp, type NewsRow } from "./data.ts";
 
 type ManualResp = { market: string; items: { received_at: string; title: string; url: string; note: string }[] };
+type NewsContent = { kind: "body" | "summary" | "headline" | "unavailable"; text: string | null; url: string | null };
 
 export function News() {
   const [market] = useMarket();
@@ -85,7 +86,7 @@ export function News() {
   const chartHref = filterTicker ? `/data?${chartParams}#stock-chart` : null;
   const columns: Column<NewsRow>[] = [
     { key: "at", label: "시각", width: "12%", render: (r) => fmtWhen(r.at) },
-    { key: "title", label: "제목", width: "auto", long: true, render: (r) => (r.url ? <a href={r.url} target="_blank" rel="noreferrer">{r.title}</a> : r.title) },
+    { key: "title", label: "제목", width: "auto", long: true },
     ...(hasTickers
       ? [
           {
@@ -176,7 +177,8 @@ export function News() {
           {labels.error ? failed("뉴스 라벨", labels.error, labels.reload, labels.loading) : null}
           {names.error ? failed("종목 이름", names.error, names.reload, names.loading) : null}
           {refs.error ? failed("판정 참조", refs.error, refs.reload, refs.loading) : null}
-          <Table columns={columns} rows={paged.rows} rowKey={(r) => r.id} empty="최근 뉴스 없음" />
+          <Table columns={columns} rows={paged.rows} rowKey={(r) => r.id} expandOn="title"
+            expand={(r) => <NewsArticle id={r.id} market={market} />} empty="최근 뉴스 없음" />
           <Pager {...paged} />
         </>
       ))}
@@ -188,6 +190,23 @@ export function News() {
       <Events market={market} />
     </>
   );
+}
+
+function NewsArticle({ id, market }: { id: number; market: Market }) {
+  const content = useResource<NewsContent>(`/news/${id}/content`, { market }, []);
+  return body(content, "기사 본문", ({ kind, text, url }) => (
+    <div className="news-article">
+      {text ? (
+        <>
+          <p className="data-muted">{kind === "body" ? "저장된 본문" : "저장된 발췌"}</p>
+          <p className="news-article-text">{text}</p>
+        </>
+      ) : (
+        <p>{kind === "headline" ? "헤드라인 전용 기사입니다." : "저장된 본문이나 발췌가 없습니다."}</p>
+      )}
+      {url ? <a href={url} target="_blank" rel="noreferrer">원문 열기</a> : null}
+    </div>
+  ));
 }
 
 type ManualItem = ManualResp["items"][number];

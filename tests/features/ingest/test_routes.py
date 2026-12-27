@@ -156,6 +156,78 @@ def test_news_list_uses_observed_group_headlines_without_changing_article(projec
         conn.close()
 
 
+@pytest.mark.parametrize("legacy_id", [None, "old-capture-id"])
+def test_news_content_reads_saved_body_and_hides_synthetic_link(project, monkeypatch, legacy_id):
+    client = _client(project)
+    root = project / "capture"
+    monkeypatch.setattr("trader.features.ingest.routes.saveticker_home", lambda: root)
+    title, publisher = "합성 기사", "로이터"
+    item_id = legacy_id or identity("news", publisher, title)
+    saved_at = NOW - timedelta(minutes=10)
+    article = Item(id=item_id, title=title, publisher=publisher, kind="news")
+    store = Store(root / "data")
+    full = article.model_copy(update={"body": "첫 문단\n\n둘째 문단", "detail_status": "ok"})
+    future = full.model_copy(update={"body": "미래 본문"})
+    for at, item in [
+        (saved_at, full),
+        (NOW - timedelta(minutes=1), article.model_copy(update={"detail_status": "pending"})),
+        (NOW + timedelta(minutes=1), future),
+    ]:
+        store.save(
+            Capture(
+                stream="news_all",
+                page_url="https://www.saveticker.com/news",
+                items=[item],
+                observed_at=at,
+            )
+        )
+    conn = db.connect(project / "state" / "trader.db")
+    try:
+        news_store.insert_items(
+            conn,
+            [
+                {
+                    "title": title,
+                    "url": f"https://www.saveticker.com/news#{item_id}",
+                    "summary": "저장된 발췌",
+                    "received_at": saved_at.isoformat(),
+                }
+            ],
+            market="KR",
+            source=f"saveticker:{publisher}",
+            query="news_all",
+            lang="ko",
+            names={},
+        )
+    finally:
+        conn.close()
+    news_id = client.get("/api/news?market=KR").json()["items"][0]["id"]
+    path = f"/api/news/{news_id}/content"
+    response = client.get(f"{path}?market=KR")
+    assert response.status_code == 200
+    assert response.json() == {"kind": "body", "text": "첫 문단\n\n둘째 문단", "url": None}
+    assert client.get(f"{path}?market=US").status_code == 404
+
+
+def test_news_content_falls_back_to_summary_and_rejects_future_news(project):
+    client = _client(project)
+    _seed(project)
+    items = client.get("/api/news?market=KR").json()["items"]
+    rss, disclosure = (x["id"] for x in items)
+    assert client.get(f"/api/news/{rss}/content?market=KR").json() == {
+        "kind": "summary",
+        "text": "s",
+        "url": "https://example.test/1",
+    }
+    assert client.get(f"/api/news/{rss + 1}/content?market=KR").status_code == 404
+    assert client.get(f"/api/news/{2**63}/content?market=KR").status_code == 422
+    assert client.get(f"/api/news/{disclosure}/content?market=KR").json() == {
+        "kind": "unavailable",
+        "text": None,
+        "url": "https://example.test/d1",
+    }
+
+
 def test_news_events_lists_disclosures_with_severity(project):
     c = _client(project)
     _seed(project)
