@@ -1,6 +1,6 @@
 # kis-trading-agent
 
-한국투자증권(KIS) OpenAPI 자동매매 에이전트. 리스크 판정과 주문 집행은 파이썬 코드가 강제하고, LLM(`Codex -p`)은 `trader tool ...` 도구만 호출한다. 이 파일은 코드가 담지 못하는 규칙만 둔다. 나머지는 타입·선언 표·계약 테스트·기능 README 가 정본이다(스펙 §2.6).
+한국투자증권(KIS) OpenAPI 자동매매 에이전트. 리스크 판정과 주문 집행은 파이썬 코드가 강제하고, LLM(`claude -p`)은 `trader tool ...` 도구만 호출한다. 이 파일은 코드가 담지 못하는 규칙만 둔다(`CLAUDE.md` 와 같은 내용을 Claude Code 밖 에이전트용으로 둔 사본이다. 규칙을 바꾸면 둘을 함께 고친다). 나머지는 타입·선언 표·계약 테스트·기능 README 가 정본이다(스펙 §2.6).
 
 ## 실행 명령
 
@@ -19,7 +19,7 @@
 | `uv run trader install [--uninstall --watchdog --dry-run]` | 로그온 시 데몬 + 웹 UI + 트레이(`app --tray --no-browser`, 브라우저는 열지 않음; `--watchdog` 이면 5분 감시) 자동 시작 등록·해제 (사용자 전용) |
 | `uv run trader migrate-home --from <옛 폴더> [--saveticker-from <수집 폴더> --dry-run]` | 옛 휴대용 폴더(또는 소스 폴더)의 `config/ secrets/ state/ docs/` 를 현재 데이터 루트(번들은 OS 사용자 데이터 폴더)로 복사(원본 유지·SQLite backup·잠금 파일 제외). 대상 원장이 있거나 데몬 실행 중이면 거부. JSON 1줄 |
 | `uv run trader accounts show\|mode\|pause\|resume\|ping\|order-test --account …\|add\|remove\|secrets import` | 계좌 목록·모드·일시정지·점검·모의 주문 연결 점검(1주 접수→즉시 취소)·추가삭제·키 가져오기 (모드 변경·`ping`·`order-test` 는 사용자 전용, `order-test` 는 paused 무관·dry-run 거부) |
-| `uv run trader ingest collect --ticker … [--market KR\|US --exchange … --asof … --force]` | 종목 수집 1회(공시·뉴스·거시 등, 절별 오류 격리) |
+| `uv run trader ingest collect --ticker … [--market KR\|US --exchange … --asof … --force]` · `trader ingest news-fulltext status\|collect\|analyze` | 종목 수집·신규 뉴스 전문 분석 |
 | `uv run trader spot analyze --ticker … [--market KR\|US --exchange … --asof … --dry-run --skip-collect]` | 종목 1개 분석 세션 → `30_decision` (`FAKE_CLAUDE=1` 없이 금지 — 금지사항) |
 | `uv run trader spot approvals list\|approve\|reject` | 승인 대기 조회·승인·거부 (`approve` 는 사용자 전용) |
 | `uv run trader spot exec-key list\|release` | 실행 키(멱등 선점) 조회·수동 해제 (`release` 는 KIS 주문 유무 확인 뒤 사용자가) |
@@ -36,9 +36,9 @@
 | `uv run trader ml features snapshot\|backfill\|derive` | 피처 스토어 오늘 스냅샷·과거 백필·파생 열 재계산 |
 | `uv run trader jobs list [--limit]\|run <kind> [--param k=v … --priority n]\|kinds` | 잡 큐 조회·요청 등록(데몬 실행 중이어야 `run` 가능)·요청 가능한 kind 목록 |
 | `uv run trader tool …` | 세션 전용 — LLM 이 쓰는 도구 명령(JSON 1줄). 사람이 직접 돌리지 않는다 |
-| `uv run trader saveticker status\|import-capture <파일>\|query\|export\|extension {install\|uninstall\|status}\|login {set\|status\|clear}` | 세이브티커 조회·Chrome 확장 설치(고정 `<데이터 루트>/saveticker-extension/` 복사 + 설치된 `trader` 를 Native host 로 등록, 재실행 가능)·해제·상태(수집은 Chrome 확장만)·계속 복구용 이메일 로그인 정보(`secrets/.env`, 값 출력 안 함) |
+| `uv run trader saveticker status\|import-capture <파일>\|query\|export\|extension {install\|uninstall\|status}\|login {set\|status\|clear}\|reports {status\|analyze}` | 세이브티커 조회·Chrome 확장 설치/해제·로그인 설정·PDF 전문 분석(구독 호출) |
 | `uv run trader notify-test` | 텔레그램 시험 메시지 1건 |
-| `uv run trader evaluation reflect\|readiness\|backtest\|paper-review\|calibration build\|rl {train\|models\|report\|promote\|demote}` | 복기·준비도·백테스트·페이퍼 리뷰·보정·RL 사이저 (`reflect` 는 `FAKE_CLAUDE=1` 없이 금지, `rl promote\|demote` 는 사용자 전용) |
+| `uv run trader evaluation reflect\|readiness\|backtest\|policy-backtest\|paper-review\|calibration build\|rl {train\|models\|report\|promote\|demote}` | 복기·준비도·백테스트·페이퍼 리뷰·보정·RL 사이저 (`reflect` 는 `FAKE_CLAUDE=1` 없이 금지, `rl promote\|demote` 는 사용자 전용) |
 | `uv run trader telegram poll\|loop [--interval]` | 텔레그램 명령 수신 1회 / 반복 (내장 `/run <kind>` 큐 요청·`/daily` 일일 리포트·`/watch add\|remove\|list` 관심종목 포함) |
 | `uv run trader dev gen-sse-keys [--check]` | `web/src/generated/sse-keys.ts` 재생성 / 최신 여부 검사 |
 | `uv run trader dev gen-nav [--check]` | `web/src/generated/nav.ts`(기능 `nav` 메뉴) 재생성 / 최신 여부 검사 |
@@ -56,7 +56,7 @@
 - **설정 섹션**: yaml 키는 `config` 의 섹션 레지스트리에 등록한 pydantic 모델(`extra="forbid"`)로만 읽는다. yaml 키를 더하면 모델과 `templates/config/*.yaml` 을 같이 바꾼다(`tests/kernel/config/test_templates.py` 가 강제).
 - **생성 파일**: `web/src/generated/sse-keys.ts`·`nav.ts` 는 생성 파일이다. 손으로 고치지 말고 `dev gen-sse-keys`·`dev gen-nav` 로 만든다. CI 게이트는 `tests/kernel/web/test_app.py::test_gen_sse_keys_matches_committed_file`·`test_gen_nav_matches_committed_file` 이고 `--check` 는 그 로컬 등가물이다.
 - **데몬 잡 설정**: 잡 시각은 `schedule.yaml` 의 점 경로 키(`JobSpec.schedule_key`)로 가리킨다. 시각을 코드에 박지 않는다.
-- **LLM 은 도구만**: LLM 은 주문·원장·파일을 직접 건드리지 않고 `trader tool` 명령(전제조건 표 `StageRule`)만 쓴다. 허용 목록은 `tool_command()` 와 일치해야 한다. (스펙 §2.3)
+- **LLM 은 도구만**: LLM 은 주문·원장·파일을 직접 건드리지 않고 `trader tool` 명령(전제조건 표 `StageRule`)만 쓴다. 허용 목록은 `tool_command()` 와 일치해야 한다. 세션 종류마다 부를 수 있는 도구(`SessionKind.tools`)·dry-run·배정 종목은 러너가 쓴 세션 범위 파일로 강제한다(env 가 아니다). (스펙 §2.3, `kernel/session/scope.py`)
 - **주문은 executor 코어에서만**: 모든 주문은 `kernel/execution` 의 코어를 지난다(게이트·멱등 claim·승인·기록). 기능이 KIS 주문 API 를 직접 부르지 않는다. 예외 둘: 파생(fo)은 다리 상태·`orders` 한 트랜잭션 때문에 자체 실행기(`features/fo/executor.py`, `LegStore`)를 쓰고, 모의 전용 연결 점검 `features/accounts/order_test.py`(`accounts order-test`, 원장 기록 없음)는 브로커로 직접 접수·취소한다. (스펙 §2.1, `features/fo/README.md` A1, `tests/kernel/registry/test_order_paths.py` `ALLOWED`)
 - **`dry_run` 은 env**: 주문 전송 차단 여부는 `--dry-run` 이 정하는 환경변수 하나로 하위 프로세스(LLM 세션 포함)까지 전달하고, 코드 경로마다 따로 두지 않는다. (스펙 §2.6)
 - **실전 auto 는 LIVE 확인**: 실전 계좌를 `auto` 로 두려면 LIVE 확인이 선행돼야 한다. (스펙 §2.1 `features/accounts`)
@@ -85,7 +85,7 @@
 - SQLite 는 WAL + 쓰기 타임아웃 30초. 금액은 `Decimal`. pydantic 모델은 `extra="forbid"`.
 - 사용자 대면 메시지·로그·docstring 은 한국어. 로거 이름은 `trader.<계층>`. 새 의존성은 Windows 휠이 있는 것만.
 - TDD: 실패 테스트를 먼저 쓰고 실행해 RED 를 확인한 뒤 구현한다. 테스트는 `tmp_path` 만 쓰고 네트워크는 막는다. 마일스톤 단위 브랜치 `feat/m<N>-<이름>`, PR 대상 main.
-- 커밋 트레일러: `Co-Authored-By: Codex Opus 5.5 <noreply@anthropic.com>`
+- 커밋 트레일러: 작성한 에이전트의 `Co-Authored-By:` 한 줄(Claude Code 는 `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`).
 
 ## 기능을 더하는 법
 
@@ -98,5 +98,5 @@
 - 커널 모듈 규약: `docs/architecture.md`
 - 진행 체크리스트: `docs/TODO.md`
 - 전환 리허설·되돌리기: `docs/runbook-transition.md` · 사용자 설명서(개요·설치·사용법): `docs/user-guide.md` · 설치판(dmg·setup.exe) 설치 안내: `docs/bundle-usage.md` · 설치 파일 빌드: `packaging/build.py`(macOS `hdiutil`, Windows Inno Setup `packaging/trader.iss`, 배포는 `v*` 태그 CI)
-- Codex 권한·세션 훅: `.Codex/settings.json`(deny = 이 금지사항) · `tools/session_start.py`(STATUS 두 절 + 열린 TODO)
+- Claude Code 권한·세션 훅(다른 에이전트도 같은 금지사항을 따른다): `.claude/settings.json`(deny = 이 금지사항) · `tools/session_start.py`(STATUS 두 절 + 열린 TODO)
 - SDD 작업 기록(로컬 전용, gitignore): `.superpowers/sdd/<날짜>-<마일스톤>/progress.md`
