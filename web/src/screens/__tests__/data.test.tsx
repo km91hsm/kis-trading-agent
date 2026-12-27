@@ -281,6 +281,28 @@ describe("데이터 화면", () => {
     expect(news.querySelectorAll("table")[0].querySelectorAll("tbody tr")).toHaveLength(2);
   });
 
+  test("기사 제목을 펼칠 때만 저장된 본문을 조회하며 제목만 남은 기사도 안내한다", async () => {
+    await mount(routes({
+      "GET /api/news/101/content": { kind: "body", text: "첫 문단\n\n둘째 문단", url: "https://news.example/101" },
+      "GET /api/news/102/content": { kind: "headline", text: null, url: null },
+    }), "news", "/data/news");
+    const news = section("news");
+    expect(callsTo("/news/101/content")).toHaveLength(0);
+    const title = button(news, "삼성전자 HBM 공급 확대");
+    expect(title.getAttribute("aria-expanded")).toBe("false");
+    await act(async () => title.click());
+    await flush();
+    expect(callsTo("/news/101/content").at(-1)?.searchParams.get("market")).toBe("KR");
+    expect(title.getAttribute("aria-expanded")).toBe("true");
+    expect(news.textContent).toContain("첫 문단\n\n둘째 문단");
+    expect(news.querySelector('a[href="https://news.example/101"]')?.textContent).toBe("원문 열기");
+    await act(async () => title.click());
+    expect(news.textContent).not.toContain("첫 문단");
+    await act(async () => button(news, "반도체 업황 점검").click());
+    await flush();
+    expect(news.textContent).toContain("헤드라인 전용 기사입니다");
+  });
+
   test("보유 종목에서 뉴스로 온 시장·종목·거래소를 차트 절까지 보존하고 다른 종목 선택 시 거래소를 지운다", async () => {
     const news = fixtureNews();
     await mount(routes({

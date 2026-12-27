@@ -36,6 +36,8 @@ CLI: `trader saveticker status | import-capture | query | export | extension ins
 - 리더 룩어헤드·신선도: `observed_at`/`received_at` 이 asof 이하인 것만. latest 화면이 asof 보다 1시간(리포트 하루, 캘린더 2주) 넘게 오래되면 수집기 정지로 보고 빼며 `snapshot.stale` 에 스트림 이름을 남긴다. 커뮤니티 트렌드(2026-10-26 수집 중단)는 읽지 않는다. 리포트 발췌는 `data/` 밖 경로를 거부한다(None).
 - 보관 이력을 지우기 전 `revision_floor`에 마지막 개정 번호를 남긴다. 다음 수집은 이 번호보다 큰 값을 배정해 전문 동기화와 JSONL 내보내기가 신규 기사를 인식하도록 한다.
 - 뉴스는 조회수·좋아요·댓글 수만 바뀐 행을 새 버전으로 쓰지 않는다(`store._stable`).
+- 뉴스 수집 준비와 저장은 현재 목록의 기사 ID로 기존 본문을 찾아 재사용한다(`store.news_detail_history`).
+- 뉴스·공시 화면에서 제목을 펼치면 기사별로 저장된 본문을 읽는다(`read_news_article`, 읽기 전용). 본문이 없으면 뉴스 원장 발췌나 수집 상태를 표시한다.
 - 코드는 `kernel/` 만 import 한다(3층 규칙). 외부 사이트 원문은 fixture 로 커밋하지 않는다(합성 데이터).
 
 ## 테스트

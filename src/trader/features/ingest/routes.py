@@ -5,6 +5,7 @@
   세이브티커 묶음 기사는 그 시점에 확인된 대표 제목을 표시한다.
   촉매·테마 라벨은 scan 소유라 scan 의 `GET /news/labels?ids=` 가 따로 낸다(프런트가 합친다).
 - `GET /news/events?market=&hours=72&limit=100` → 공시(`query='disclosure'`, severity 포함).
+- `GET /news/{id}/content?market=` → 저장된 본문 또는 원장 발췌, 유효한 원문 링크.
 - `GET /news/manual?market=`·`POST /news/manual {market, text, url?}` → 시장 공통 수동 입력
   (`manual_inputs.read_market`/`append_market`, `state/manual_inputs/_market_<시장>.md`).
 """
@@ -12,16 +13,19 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from contextlib import closing
 from datetime import UTC, timedelta
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from trader.features.ingest import macro_view, manual_inputs, news_store
-from trader.features.saveticker.api import news_revision, read_group_headlines
+from trader.features.saveticker.api import home as saveticker_home
+from trader.features.saveticker.api import news_revision, read_group_headlines, read_news_article
 from trader.kernel.registry.types import SseKey
 from trader.kernel.web.auth import (
     is_direct_local,
@@ -111,6 +115,66 @@ def fulltext_body(request: Request, sha256: str) -> PlainTextResponse:
         raise HTTPException(404, "분석한 기사 본문을 찾을 수 없습니다")
     return PlainTextResponse(text, headers={"Cache-Control": "private, no-store",
         "X-Content-Type-Options": "nosniff", "Cross-Origin-Resource-Policy": "same-origin"})
+def _article_link(url: str | None, *, saveticker: bool) -> tuple[str | None, str | None]:
+    """원문 URL과 세이브티커 멱등 저장에 쓰는 합성 ID를 구분한다."""
+    if not url:
+        return None, None
+    try:
+        link = urlsplit(url)
+    except ValueError:
+        return None, None
+    if link.scheme not in {"http", "https"} or not link.hostname or link.username or link.password:
+        return None, None
+    if (
+        saveticker
+        and link.hostname in {"saveticker.com", "www.saveticker.com"}
+        and link.path.rstrip("/") == "/news"
+        and not link.query
+    ):
+        return None, link.fragment or None
+    return url, None
+
+
+@router.get("/{news_id}/content")
+def news_content(
+    request: Request, news_id: int = Path(gt=0, le=2**63 - 1), market: str = Query("KR")
+) -> dict:
+    """목록에서 선택한 기사 하나의 저장된 내용을 읽는다."""
+    m = _market(market)
+    deps = request.app.state.deps
+    now = deps.now()
+    stamp = now.astimezone(UTC).isoformat()
+    with closing(deps.conn_factory()) as conn:
+        row = conn.execute(
+            "SELECT source,query,title,url,summary FROM news_items WHERE id=? AND market=? "
+            "AND received_at<=? AND COALESCE(published_at, received_at)<=?",
+            (news_id, m, stamp, stamp),
+        ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="뉴스를 찾을 수 없습니다")
+
+    saveticker = row["source"].startswith("saveticker:")
+    url, item_id = _article_link(row["url"], saveticker=saveticker)
+    article = None
+    if saveticker and row["query"] == "news_all":
+        try:
+            article = read_news_article(
+                saveticker_home(),
+                asof=now,
+                publisher=row["source"].split(":", 1)[1],
+                title=row["title"],
+                item_id=item_id,
+            )
+        except sqlite3.Error as exc:
+            raise HTTPException(status_code=503, detail="수집 DB를 읽을 수 없습니다") from exc
+    if article and article.source_url:
+        url = _article_link(article.source_url, saveticker=True)[0] or url
+    if article and article.detail_status == "ok" and article.body.strip():
+        return {"kind": "body", "text": article.body, "url": url}
+    if row["summary"] and row["summary"].strip():
+        return {"kind": "summary", "text": row["summary"], "url": url}
+    kind = "headline" if article and article.detail_status == "ok" else "unavailable"
+    return {"kind": kind, "text": None, "url": url}
 
 
 @router.get("/events")

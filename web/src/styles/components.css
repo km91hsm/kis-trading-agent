@@ -139,6 +139,22 @@
   background: transparent;
   color: var(--fg-muted);
 }
+.cell-toggle {
+  max-width: 100%;
+  min-height: var(--touch);
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  text-align: start;
+  text-decoration: underline;
+  text-underline-offset: 0.16em;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.table .cell-toggle { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cell-toggle:focus-visible { outline-offset: -2px; }
 
 /* 행 카드(좁은 폭) */
 .row-cards {

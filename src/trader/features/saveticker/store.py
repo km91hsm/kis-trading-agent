@@ -47,6 +47,18 @@ _CACHED_NEWS_DETAIL_SQL = (
     "ORDER BY seq DESC LIMIT 1"
 )
 
+_NEWS_REVISION_WHERE = (
+    "stream='news_all' AND item_id=? AND received_at<=? AND json_extract(payload,'$.kind')='news' "
+    "AND COALESCE(json_extract(payload,'$.published_at'), received_at)<=?"
+)
+_LATEST_NEWS_SQL = (
+    f"SELECT payload FROM revisions WHERE {_NEWS_REVISION_WHERE} ORDER BY seq DESC LIMIT 1"
+)
+_ARTICLE_BODY_SQL = (
+    f"SELECT payload FROM revisions WHERE {_NEWS_REVISION_WHERE} "
+    "AND json_extract(payload,'$.detail_status')='ok' AND TRIM(json_extract(payload,'$.body'))<>'' "
+    "ORDER BY seq DESC LIMIT 1"
+)
 
 def _json(value) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True)

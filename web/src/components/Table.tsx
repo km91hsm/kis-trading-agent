@@ -24,6 +24,8 @@ export type TableProps<T> = {
   rows: T[];
   rowKey: (row: T) => string | number;
   expand?: (row: T) => ReactNode;
+  /** 펼치기 버튼으로 쓸 텍스트 열. 지정하지 않으면 별도 버튼을 그린다. */
+  expandOn?: string;
   empty?: string;
   partial?: boolean;
   csvHref?: string;
@@ -36,7 +38,7 @@ function cellClass<T>(col: Column<T>, first: boolean): string {
   return cls.join(" ");
 }
 
-export function Table<T>({ columns: given, rows, rowKey, expand, empty, partial, csvHref }: TableProps<T>) {
+export function Table<T>({ columns: given, rows, rowKey, expand, expandOn, empty, partial, csvHref }: TableProps<T>) {
   const columns = oneLong(given);
   const wide = useWide();
   const [openKeys, setOpenKeys] = useState<Set<string | number>>(() => new Set());
@@ -47,6 +49,12 @@ export function Table<T>({ columns: given, rows, rowKey, expand, empty, partial,
       else next.add(k);
       return next;
     });
+  const toggleColumn = expand ? columns.find((c) => c.key === expandOn) : undefined;
+  const renderToggleCell = (col: Column<T>, row: T, k: string | number) => (
+    <button type="button" className="cell-toggle" aria-expanded={openKeys.has(k)} onClick={() => toggle(k)}>
+      {cellOf(col, row)}
+    </button>
+  );
 
   const bar =
     partial || csvHref ? (
@@ -77,13 +85,15 @@ export function Table<T>({ columns: given, rows, rowKey, expand, empty, partial,
           {rows.map((row) => {
             const k = rowKey(row);
             return (
-              <RowCard
+              <RowCard<T>
                 key={k}
-                columns={columns}
+                columns={toggleColumn ? columns.map((col) => col === toggleColumn
+                  ? { ...col, render: (value) => renderToggleCell(col, value, k) }
+                  : col) : columns}
                 row={row}
                 expanded={expand ? expand(row) : undefined}
                 open={openKeys.has(k)}
-                onToggle={expand ? () => toggle(k) : undefined}
+                onToggle={expand && !toggleColumn ? () => toggle(k) : undefined}
               />
             );
           })}
@@ -119,16 +129,16 @@ export function Table<T>({ columns: given, rows, rowKey, expand, empty, partial,
                 <Fragment key={k}>
                   <tr>
                     {columns.map((c, i) => {
-                      const content = cellOf(c, row);
+                      const content = c === toggleColumn ? renderToggleCell(c, row, k) : cellOf(c, row);
                       const full = c.long ? fullTextOf(c, row) : undefined;
                       return (
                         <td key={c.key} className={cellClass(c, i === 0)} title={full}>
-                          {i === 0 && expand ? (
+                          {i === 0 && expand && !toggleColumn ? (
                             <button type="button" className="row-toggle" aria-expanded={open} aria-label={open ? "접기" : "펼치기"} onClick={() => toggle(k)}>
                               {open ? "▾" : "▸"}
                             </button>
                           ) : null}
-                          {full !== undefined ? (
+                          {full !== undefined && c !== toggleColumn ? (
                             <Tooltip text={full}>
                               <span className="cell-ellipsis">{content}</span>
                             </Tooltip>

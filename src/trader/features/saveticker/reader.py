@@ -32,10 +32,12 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from trader.features.saveticker.dom import identity
+from trader.features.saveticker.models import Item
 from trader.features.saveticker.paths import DEFAULT_DIR as DEFAULT_DIR  # 재노출
 from trader.features.saveticker.paths import resolve_dir as resolve_dir  # 재노출
 from trader.features.saveticker.report_store import research_reports
 from trader.features.saveticker.settings import load_cfg
+from trader.features.saveticker.store import _ARTICLE_BODY_SQL, _LATEST_NEWS_SQL
 from trader.kernel.config import KST
 from trader.kernel.config.errors import ConfigError
 from trader.kernel.ledger.names import kr_ticker_code as kr_ticker_code
@@ -286,6 +288,22 @@ def news_revision(*, asof: datetime) -> int:
         (asof.astimezone(UTC).isoformat(),),
     )
     return rows[0][0] if rows else 0
+def read_news_article(
+    root: Path, *, asof: datetime, publisher: str, title: str, item_id: str | None = None
+) -> Item | None:
+    """수집 DB에서 기사 하나를 읽는다. 보강된 본문이 있으면 최신 목록 행보다 우선한다."""
+    if asof.tzinfo is None:
+        raise ValueError("asof에 시간대가 필요합니다")
+    path = root / "data" / "feed.sqlite3"
+    if not path.is_file():
+        return None
+    stamp = asof.astimezone(UTC).isoformat()
+    key = (item_id or identity("news", publisher, title), stamp, stamp)
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+        row = db.execute(_ARTICLE_BODY_SQL, key).fetchone()
+        if row is None:
+            row = db.execute(_LATEST_NEWS_SQL, key).fetchone()
+    return Item.model_validate_json(row[0]) if row else None
 
 
 # --- 스냅샷(세션 입력) -------------------------------------------------------------------
